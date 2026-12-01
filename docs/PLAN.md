@@ -20,7 +20,7 @@
 
 ## 2. 本机已核实环境
 
-- **工作目录**：`/Users/fky/Developer/dsh-intelligenceUI`（当前尚未初始化代码骨架）
+- **工作目录**：`/Users/fky/Developer/dsh-intelligenceUI`（Git 仓库已就绪，Phase 0～2 已完成并提交；当前 58/58 测试全绿）
 - **OS**：macOS
 - **Node**：`v24.21.0`
 - **pnpm**：`12.18.0`
@@ -95,8 +95,18 @@
   - 已由 **Codex (`gpt-6.2-sol`, `max`)** 完成 `storage`、`keepalive-runner`、`runtime`、`commands`（`/cacheline` 11 个子命令）、`http-bridge`（4 条 `/api/cacheline/*` 路由含防背压 SSE）与 Cordis 4.1.0 入口 `index.ts`；
   - 已由 **Codex (`gpt-6.2-astra`, `max`)** 对照本机真实 Cordis 4.1.0 / DSH `0.2.2-rc.5` 源码完成深度 Review（揪出并彻底修复 2 个 P0 真实启动崩溃 + 11 个 P1 + 全部 P2 隐患）；
   - 已通过 **58 项单测/集成测试**（`46 core + 12 host`）以及 **本机真实 DSH `0.2.2-rc.5` Cordis `4.1.0` + `dsh-system-prompt` + `dsh-storage-json` + `dsh-commands` 真机挂载 / 热重载 / 零泄漏卸载实测**。
-- [ ] **Phase 3：前端胶囊与 X 光诊断台 (`packages/dsh-plugin/src/client`)**
-  - 复杂状态与 X 光条交互设计派 **Claude (`claude-fable-5-2`, `high`)**，常规 React 组件编码派 **Claude (`claude-opus-5-5`, `xhigh`)**；
-  - 严格对齐 DSH 主题 token 与零直接 `ctx` 铁律。
+- [ ] **Phase 3（当前下一步）：前端胶囊与 X 光诊断台 (`packages/dsh-plugin/src/client`)**
+  - 复杂状态管理（SSE 实时流 + 断线重连 + `ctx.sessions.onScreen` / `visibilityState` / `focus` 心跳租约）与 X 光色块条交互架构派 **Claude (`claude-fable-5-2`, `high`)**，常规 React 组件编码派 **Claude (`claude-opus-5-5`, `xhigh`)**；
+  - 严格对齐 DSH 原生槽位（`conversation.composer.dock` 胶囊 `id: 'cacheline', order: 2` + `ctx.sidebarRightTabs` / `sidebar.right.pane.tab` 3 页签抽屉）、`@deepseek-ai/dsh-client-ui-primitives`、`--dsw-*` 主题变量、零直接 `ctx` 铁律（Inject Factory），以及浏览器端 `window.__ModuleLoader__.load({ id: 'dsh-cacheline', factory: require => ... })` classic-script 产物格式（参考本机 `dsh-client-ui-plan/lib/client.js`）；
+  - 同步恢复 `packages/dsh-plugin/package.json` 的 `./client` 导出与 `dsh.client` 清单声明（Phase 2 期间按 Review 建议暂隐，待构建产出 `lib/client.js` 后恢复）。
 - [ ] **Phase 4：跨模型联合验收与开源打包**
-  - Codex (`gpt-6.2-astra`, `max`) + Claude (`claude-opus-5-5`, `xhigh`) 联合走查；补齐中英双语 README 与 `dsh.bundle` 校验，本机真机端到端验收。
+  - Codex (`gpt-6.2-astra`, `max`) + Claude (`claude-opus-5-5`, `xhigh`) 联合走查；补齐中英双语 README（`README.md` / `README.zh-CN.md`）与 `dsh.bundle` + `dsh.client` 清单校验，本机真机端到端验收。
+
+---
+
+## 6. 交接运维备忘（供新会话总代理参考）
+
+1. **前序会话记录**：初始调研与 `/grill-me` 见 `8363367d-7331-4516-91f2-8807aa534468`；Phase 0～2 实施与真机冒烟见 `04cd98e5-f734-4449-9c7a-a794e4ed85ac`。
+2. **用户补充要求**：调用 MCP 时给足时间、不要为了省时间截断答案（用户不赶时间）；Antigravity MCP 单次传输上限为 3 分钟，因此给 `timeout_seconds: 175` 并在需要时通过 `session_id` + `*_reply` / `fork` 完整续接，绝不降档模型或缩水内容。
+3. **本机 DSH 参考源码路径**：`/Applications/DeepSeek Harness.app/Contents/Resources/app/dsh/node_modules/@deepseek-ai/`（重点参考 `dsh-client-ui-chat/src/client/chat/StatsPills.tsx`、`dsh-client-ui-plan/src/client/index.ts`、`dsh-client-ui-plan/lib/client.js`、`dsh-client-ui-theme/src/styles/design-platform.css`、`dsh-client-modules/src/client/manifest.ts`）。
+4. **前后端已定案接口**：见 `packages/dsh-plugin/src/shared/routes.ts` 与 `packages/dsh-plugin/src/shared/protocol.ts`（4 条 `/api/cacheline/*` 路由 + `CachelineStateSnapshot` / `FocusHeartbeatPayload` / `CachelineActionPayload`）。
