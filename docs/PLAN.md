@@ -87,10 +87,10 @@
 
 - [x] **Phase 0（已完成）：真实接口验明正身**
   - 已由 **Codex (`gpt-6.2-astra`, `reasoning_effort: "max"`, `sandbox: "read-only"`)** 实地核实本机 `/usr/local/bin/dsh`（`0.2.2-rc.5`）完整源码，结果已沉淀至 `docs/dsh-0.2.2-api-notes.md`。
-- [ ] **Phase 1：纯核心引擎 (`packages/core`)**
-  - 初始化 pnpm workspace 与 TypeScript / Vitest 工程；
-  - 派 **Codex (`gpt-6.2-sol`, `max`)** 实现 `providers` / `linker` / `blame` / `keepalive` / `ledger` 与高覆盖单测；
-  - 派 **Codex (`gpt-6.2-astra`, `max`)** 做深度 Review。
+- [x] **Phase 1（已完成）：纯核心引擎 (`packages/core`)**
+  - 已初始化 pnpm workspace 与 TypeScript / Vitest 工程；
+  - 已由 **Codex (`gpt-6.2-sol`, `max`)** 完成零依赖核心模块 `types` / `providers` / `linker` / `blame` / `keepalive` / `ledger`；
+  - 已由 **Codex (`gpt-6.2-astra`, `max`)** 完成两轮深度 Review（共揪出并修复 6 个 P1 + 10 个 P2 边界隐患），45 项 Vitest 单测全部通过，`typecheck` / `build` 零报错。
 - [ ] **Phase 2：DSH 宿主适配层 (`packages/dsh-plugin/src/host`)**
   - 派 **Codex (`gpt-6.2-sol`, `max`)** 对接真实 DSH `0.2.2-rc.5` 接口、静默续命执行器、本地持久化与 `/cacheline` 命令；
   - 派 **Codex (`gpt-6.2-astra`, `max`)** Review，并在本机 `dsh` 真机挂载验证。
