@@ -1,0 +1,101 @@
+# `dsh-cacheline` 项目规划与交接文档
+
+> 本文档用于在全新会话中零损耗承接项目上下文。前期完整调研与 `/grill-me` 决策记录见原会话 `8363367d-7331-4516-91f2-8807aa534468`。
+
+---
+
+## 1. 团队角色、沟通要求与模型调度铁律
+
+- **你的角色**：本项目的**总代理（主代理）**，统一与用户交接、把控架构与验收、调度 Codex MCP 和 Claude MCP。
+- **沟通风格（铁律）**：**全程说人话**！尤其在转述 Codex 的技术分析、排查结果或报错时，务必把硬核底层术语翻译成通俗易懂的日常中文再向用户汇报。
+- **模型调度规则（用户明确指定，严格遵守）**：
+  - **Claude MCP（`claude_claude-mcp`，负责前端 & UI/UX）**：
+    - 常规前端编码：`model: "claude-opus-5-5"`, `effort: "xhigh"`
+    - 较复杂前端/交互架构：`model: "claude-fable-5-2"`, `effort: "high"`
+  - **Codex MCP（`codex_codex-mcp`，负责后端 / Research / Review）**：
+    - 一般后端编码：`model: "gpt-6.2-sol"`, `reasoning_effort: "max"`
+    - Review / Research / 复杂系统问题：`model: "gpt-6.2-astra"`, `reasoning_effort: "max"`
+
+---
+
+## 2. 本机已核实环境
+
+- **工作目录**：`/Users/fky/Developer/dsh-intelligenceUI`（当前尚未初始化代码骨架）
+- **OS**：macOS
+- **Node**：`v24.21.0`
+- **pnpm**：`12.18.0`
+- **已安装 DSH**：`/usr/local/bin/dsh` — 版本 **`0.2.2-rc.5`**（Electron + CLI 打包版本）
+
+---
+
+## 3. 产品定位与已拍板设计决策
+
+**项目名称**：`dsh-cacheline`（按**直接可开源 + 上架 DSH 插件市场**的标准开发，含 `dsh.bundle` 清单、完整测试与中英双语文档）
+
+**一句话定位**：面向 DeepSeek Harness（DSH）的**多插件提示词保缓存编译器 + 内鬼定位 X 光台 + 防反亏静默续命引擎**。
+
+| 决策项 | 已拍板方案 |
+| :--- | :--- |
+| **目标模型商** | **多模型通吃**：DeepSeek、Anthropic（Claude）、OpenAI、自定义中转站全支持；按模型商自动适配 TTL、显式缓存断点（如 Anthropic `cache_control`）与价格表，支持用户手动覆盖中转站参数。 |
+| **缓存续命（Keepalive）执行方式** | **后台静默续命**：复用上一轮逐字节完全一致的前缀（System + Tools + 历史消息），仅在末尾附极短探测并设 `max_tokens: 1`、`stream: false`；绕过 Agent 工具循环，用完即焚，**绝不写入聊天记录或会话历史**。 |
+| **续命防反亏刹车** | **智能省钱守卫**：① 缓存 token 达门槛（默认 ≥ 15k）且为短 TTL 服务商才自动待命（DeepSeek 官方长缓存默认关闭自动续命，可手动开）；② 数学止损封顶（默认最多连续续 3 次，费用严格低于过期重写成本）；③ 感知窗口活跃/电脑休眠自动停；④ 一键**“临时加时锁”**手动强制续命。 |
+| **多会话并发控制** | **聚焦保护**：默认只自动保「当前正在看的 1 个活跃会话」；后台会话默认不续，除非手动点过“加时锁”；全局并发硬上限默认 3 个会话（可配置）。 |
+| **前缀编译力度** | **分级自动编译**：① 100% 语义安全的优化全自动（工具顺序 & JSON Schema 键名确定性规范化、明确静态/动态片段分道到稳态前区与动态尾区、自动在交界处打显式缓存断点）；② 拿不准语义优先级的第三方黑盒插件**不擅自改动**，标红报出“第几号 token 被哪个插件炸了”，由用户一键放行移至动态尾区（支持秒级撤销）。 |
+| **前端界面（v1）** | **极简状态胶囊 + 抽屉式“缓存 X 光诊断台”**：输入框/顶栏一颗药丸（命中率 % + TTL 倒计时圆环 + 一键加时锁 + 已省金额）；点开抽屉含 3 个页签（① 前缀 X 光色块条与抓内鬼 + 一键修复；② 续命控制与净省钱账本；③ 插件缓存健康榜）；同时提供 `/cacheline` 命令兼容纯终端。 |
+| **底层架构分层** | **原生 DSH 插件 + 两层硬解耦**（pnpm workspace）：`packages/core`（纯 TS、零 DSH 依赖，可独立单测与未来跨工具复用）+ `packages/dsh-plugin`（极薄 Cordis 宿主层 `host/` + React 前端 `client/`，严格遵守 DSH 铁律：React 组件零直接访问 Cordis `ctx`，状态与动作经由 Inject Factory 传入）。 |
+
+### 必须守住的工程红线
+1. **绝不造假命中率**：真实缓存读写数严格以模型商返回的 `usage` 为准；本地仅计算“前缀一致率”与“首个差异偏移量”用于定位内鬼，在界面明确区分。
+2. **续命 4 道安检门**：发送前检查 `未在生成中` + `快照前缀仍为最新` + `未超止损/休眠` + `未超全局并发配额`；中转站报错时自动熔断停续，不刷屏。
+3. **热重载/卸载零泄漏**：Cordis `ctx.effect` / dispose 必须彻底清理所有定时器、事件订阅与缓存句柄。
+
+---
+
+## 4. 仓库结构目标
+
+```text
+/Users/fky/Developer/dsh-intelligenceUI
+├── package.json                  # pnpm workspace 根配置
+├── pnpm-workspace.yaml
+├── tsconfig.base.json
+├── README.md / README.zh-CN.md
+├── docs/
+│   ├── PLAN.md                   # 本规划与交接文档
+│   └── dsh-0.2.2-api-notes.md    # Phase 0 产出：本机 DSH 0.2.2-rc.5 真实接口备忘录
+└── packages/
+    ├── core/                     # @dsh-cacheline/core
+    │   ├── src/
+    │   │   ├── types.ts
+    │   │   ├── providers.ts      # 多模型 TTL、费率表与探测模板兜底
+    │   │   ├── linker.ts         # 稳态/动态分道、工具规范化、显式断点注入
+    │   │   ├── blame.ts          # 逐轮前缀 Diff + 精确到插件/偏移量的归因引擎
+    │   │   ├── keepalive.ts      # 盈亏止损状态机 + 多会话聚焦保护 & 并发锁
+    │   │   └── ledger.ts         # 净省钱账本与插件健康度评级
+    │   └── test/                 # Vitest 全量单测
+    └── dsh-plugin/               # dsh-cacheline（含 dsh.bundle manifest）
+        ├── package.json
+        ├── src/
+        │   ├── host/             # Cordis apply(ctx)、systemPrompt/llm 钩子、静默续命、/cacheline
+        │   ├── client/           # StatusPill、XRayDrawer（3 页签）、Inject Factory
+        │   └── shared/           # host <-> client 契约类型
+        └── test/
+```
+
+---
+
+## 5. 分阶段执行路线与当前进度
+
+- [x] **Phase 0（已完成）：真实接口验明正身**
+  - 已由 **Codex (`gpt-6.2-astra`, `reasoning_effort: "max"`, `sandbox: "read-only"`)** 实地核实本机 `/usr/local/bin/dsh`（`0.2.2-rc.5`）完整源码，结果已沉淀至 `docs/dsh-0.2.2-api-notes.md`。
+- [ ] **Phase 1：纯核心引擎 (`packages/core`)**
+  - 初始化 pnpm workspace 与 TypeScript / Vitest 工程；
+  - 派 **Codex (`gpt-6.2-sol`, `max`)** 实现 `providers` / `linker` / `blame` / `keepalive` / `ledger` 与高覆盖单测；
+  - 派 **Codex (`gpt-6.2-astra`, `max`)** 做深度 Review。
+- [ ] **Phase 2：DSH 宿主适配层 (`packages/dsh-plugin/src/host`)**
+  - 派 **Codex (`gpt-6.2-sol`, `max`)** 对接真实 DSH `0.2.2-rc.5` 接口、静默续命执行器、本地持久化与 `/cacheline` 命令；
+  - 派 **Codex (`gpt-6.2-astra`, `max`)** Review，并在本机 `dsh` 真机挂载验证。
+- [ ] **Phase 3：前端胶囊与 X 光诊断台 (`packages/dsh-plugin/src/client`)**
+  - 复杂状态与 X 光条交互设计派 **Claude (`claude-fable-5-2`, `high`)**，常规 React 组件编码派 **Claude (`claude-opus-5-5`, `xhigh`)**；
+  - 严格对齐 DSH 主题 token 与零直接 `ctx` 铁律。
+- [ ] **Phase 4：跨模型联合验收与开源打包**
+  - Codex (`gpt-6.2-astra`, `max`) + Claude (`claude-opus-5-5`, `xhigh`) 联合走查；补齐中英双语 README 与 `dsh.bundle` 校验，本机真机端到端验收。
