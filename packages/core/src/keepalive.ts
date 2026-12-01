@@ -144,7 +144,7 @@ function validateConfig(config: KeepaliveConfig): KeepaliveConfig {
 
 interface SessionTurn {
   snapshot: KeepaliveTurnSnapshot
-  readonly profile: ProviderProfile
+  profile: ProviderProfile
   stale: boolean
   lastActivityMs: number
   consecutiveCount: number
@@ -213,6 +213,13 @@ export class KeepaliveCoordinator {
     if (previous && (profile.provider !== previous.profile.provider || profile.model !== previous.profile.model)) {
       this.resetCircuit(sessionId)
     }
+  }
+
+  /** Apply an updated provider profile to the active generation without resetting counters or spend. */
+  updateSessionProfile(sessionId: string, profile: ProviderProfile): void {
+    const turn = this.sessions.get(sessionId)?.turn
+    if (!turn) return
+    turn.profile = { ...profile, pricing: profile.pricing && { ...profile.pricing } }
   }
 
   removeSession(sessionId: string): void {
@@ -314,6 +321,56 @@ export class KeepaliveCoordinator {
     this.inFlight.set(sessionId, { ticket, turn, reservedSpendUsd })
     turn.consecutiveCount++
     return { ...ticket }
+  }
+
+  /**
+   * Reserve a ticket for an explicit user-triggered probe. Bypasses timing,
+   * focus, and auto-disabled gates while still enforcing idle/generation
+   * freshness, circuit breaker, concurrency cap, and anti-loss economics.
+   */
+  beginManualProbe(
+    sessionId: string,
+    nowMs: number,
+  ): { readonly ticket: ProbeTicket } | { readonly reason: SessionBlockReason } {
+    const session = this.sessions.get(sessionId)
+    const turn = session?.turn
+    if (!turn) return { reason: 'no-snapshot' }
+    if (session.generating) return { reason: 'generating' }
+    if (this.inFlight.has(sessionId)) return { reason: 'in-flight' }
+    if (!nonNegativeFinite(nowMs)) return { reason: 'invalid-input' }
+    if (turn.stale || !nonNegativeFinite(turn.lastActivityMs) || nowMs < turn.lastActivityMs) {
+      return { reason: 'stale-snapshot' }
+    }
+    if (this.inFlight.size >= this.config.maxConcurrentSessions) return { reason: 'concurrency-limit' }
+
+    const openedAtMs = session.circuitOpenedAtMs
+    if (openedAtMs !== null && nowMs - openedAtMs < this.config.circuitCooldownMs) {
+      return { reason: 'circuit-open' }
+    }
+
+    const cachedTokens = resolveCachedTokens(turn.snapshot, turn.profile)
+    if (cachedTokens === null || cachedTokens < this.config.minCachedTokens) {
+      return { reason: 'insufficient-cache' }
+    }
+
+    const economics = evaluateKeepaliveEconomics(cachedTokens, turn.consecutiveCount, turn.profile, {
+      ...this.config,
+      uncachedTokens: turn.profile.family === 'openai' ? 0 : turn.snapshot.usage?.inputTokens,
+      priorSpendUsd: turn.spendUsd,
+    })
+    if (!economics.allowed || economics.nextProbeCostUsd === null) {
+      return { reason: economics.reason === 'allowed' ? 'spend-limit' : economics.reason }
+    }
+
+    const ticket: ProbeTicket = {
+      id: ++this.nextTicketId,
+      sessionId,
+      generation: turn.snapshot.generation,
+      startedAtMs: nowMs,
+    }
+    this.inFlight.set(sessionId, { ticket, turn, reservedSpendUsd: economics.nextProbeCostUsd })
+    turn.consecutiveCount++
+    return { ticket: { ...ticket } }
   }
 
   completeProbe(ticket: ProbeTicket, result: ProbeResult, nowMs: number): void {

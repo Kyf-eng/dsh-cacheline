@@ -91,9 +91,10 @@
   - 已初始化 pnpm workspace 与 TypeScript / Vitest 工程；
   - 已由 **Codex (`gpt-6.2-sol`, `max`)** 完成零依赖核心模块 `types` / `providers` / `linker` / `blame` / `keepalive` / `ledger`；
   - 已由 **Codex (`gpt-6.2-astra`, `max`)** 完成两轮深度 Review（共揪出并修复 6 个 P1 + 10 个 P2 边界隐患），45 项 Vitest 单测全部通过，`typecheck` / `build` 零报错。
-- [ ] **Phase 2：DSH 宿主适配层 (`packages/dsh-plugin/src/host`)**
-  - 派 **Codex (`gpt-6.2-sol`, `max`)** 对接真实 DSH `0.2.2-rc.5` 接口、静默续命执行器、本地持久化与 `/cacheline` 命令；
-  - 派 **Codex (`gpt-6.2-astra`, `max`)** Review，并在本机 `dsh` 真机挂载验证。
+- [x] **Phase 2（已完成）：DSH 宿主适配层 (`packages/dsh-plugin/src/host`)**
+  - 已由 **Codex (`gpt-6.2-sol`, `max`)** 完成 `storage`、`keepalive-runner`、`runtime`、`commands`（`/cacheline` 11 个子命令）、`http-bridge`（4 条 `/api/cacheline/*` 路由含防背压 SSE）与 Cordis 4.1.0 入口 `index.ts`；
+  - 已由 **Codex (`gpt-6.2-astra`, `max`)** 对照本机真实 Cordis 4.1.0 / DSH `0.2.2-rc.5` 源码完成深度 Review（揪出并彻底修复 2 个 P0 真实启动崩溃 + 11 个 P1 + 全部 P2 隐患）；
+  - 已通过 **58 项单测/集成测试**（`46 core + 12 host`）以及 **本机真实 DSH `0.2.2-rc.5` Cordis `4.1.0` + `dsh-system-prompt` + `dsh-storage-json` + `dsh-commands` 真机挂载 / 热重载 / 零泄漏卸载实测**。
 - [ ] **Phase 3：前端胶囊与 X 光诊断台 (`packages/dsh-plugin/src/client`)**
   - 复杂状态与 X 光条交互设计派 **Claude (`claude-fable-5-2`, `high`)**，常规 React 组件编码派 **Claude (`claude-opus-5-5`, `xhigh`)**；
   - 严格对齐 DSH 主题 token 与零直接 `ctx` 铁律。

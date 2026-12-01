@@ -280,4 +280,36 @@ describe('keepalive: coordinator 4 safety gates, focus lease, concurrency cap, c
     expect(cd.dueAtMs).toBe(t0 + 10_000) // half of 20s TTL
     expect(coord.evaluateSession('s1', t0).reason).toBe('not-due')
   })
+
+  it('supports manual probe reservation (bypassing timing/focus while still enforcing circuit/spend/concurrency) and live profile updates', () => {
+    const coord = new KeepaliveCoordinator()
+    const t0 = 1_000_000
+    coord.recordTurnSnapshot({
+      sessionId: 's1',
+      generation: 1,
+      capturedAtMs: t0,
+      usage: { inputTokens: 0, outputTokens: 20, cacheWriteTokens: 20_000 },
+    }, claude)
+
+    // Before due time & unfocused -> normal beginProbe is null, but beginManualProbe reserves a real ticket!
+    expect(coord.beginProbe('s1', t0 + 10_000)).toBeNull()
+    const res = coord.beginManualProbe('s1', t0 + 10_000)
+    expect('ticket' in res).toBe(true)
+    if ('ticket' in res) {
+      coord.completeProbe(res.ticket, {
+        status: 'success',
+        usage: { inputTokens: 0, outputTokens: 1, cacheReadTokens: 20_000, cacheWriteTokens: 0 },
+      }, t0 + 11_000)
+      expect(coord.evaluateSession('s1', t0 + 12_000).consecutiveCount).toBe(1)
+    }
+
+    // Live profile update disabling autoKeepaliveDefault takes effect immediately while keeping counters!
+    const disabled = resolveProviderProfile('anthropic', 'claude-sonnet-4-5', [
+      { provider: 'anthropic', model: 'claude-sonnet-4-5', autoKeepaliveDefault: false },
+    ])
+    coord.updateSessionProfile('s1', disabled)
+    const afterUpdate = coord.evaluateSession('s1', t0 + 281_000)
+    expect(afterUpdate.consecutiveCount).toBe(1)
+    expect(afterUpdate.reason).toBe('auto-disabled')
+  })
 })
