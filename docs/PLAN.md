@@ -20,7 +20,7 @@
 
 ## 2. 本机已核实环境
 
-- **工作目录**：`/Users/fky/Developer/dsh-intelligenceUI`（Git 仓库已就绪，Phase 0～2 已完成并提交；当前 58/58 测试全绿）
+- **工作目录**：`/Users/fky/Developer/dsh-intelligenceUI`（Git 仓库已就绪，Phase 0～4 全部完成；当前 **186/186** 测试全绿）
 - **OS**：macOS
 - **Node**：`v24.21.0`
 - **pnpm**：`12.18.0`
@@ -95,12 +95,14 @@
   - 已由 **Codex (`gpt-6.2-sol`, `max`)** 完成 `storage`、`keepalive-runner`、`runtime`、`commands`（`/cacheline` 11 个子命令）、`http-bridge`（4 条 `/api/cacheline/*` 路由含防背压 SSE）与 Cordis 4.1.0 入口 `index.ts`；
   - 已由 **Codex (`gpt-6.2-astra`, `max`)** 对照本机真实 Cordis 4.1.0 / DSH `0.2.2-rc.5` 源码完成深度 Review（揪出并彻底修复 2 个 P0 真实启动崩溃 + 11 个 P1 + 全部 P2 隐患）；
   - 已通过 **58 项单测/集成测试**（`46 core + 12 host`）以及 **本机真实 DSH `0.2.2-rc.5` Cordis `4.1.0` + `dsh-system-prompt` + `dsh-storage-json` + `dsh-commands` 真机挂载 / 热重载 / 零泄漏卸载实测**。
-- [ ] **Phase 3（当前下一步）：前端胶囊与 X 光诊断台 (`packages/dsh-plugin/src/client`)**
-  - 复杂状态管理（SSE 实时流 + 断线重连 + `ctx.sessions.onScreen` / `visibilityState` / `focus` 心跳租约）与 X 光色块条交互架构派 **Claude (`claude-fable-5-2`, `high`)**，常规 React 组件编码派 **Claude (`claude-opus-5-5`, `xhigh`)**；
-  - 严格对齐 DSH 原生槽位（`conversation.composer.dock` 胶囊 `id: 'cacheline', order: 2` + `ctx.sidebarRightTabs` / `sidebar.right.pane.tab` 3 页签抽屉）、`@deepseek-ai/dsh-client-ui-primitives`、`--dsw-*` 主题变量、零直接 `ctx` 铁律（Inject Factory），以及浏览器端 `window.__ModuleLoader__.load({ id: 'dsh-cacheline', factory: require => ... })` classic-script 产物格式（参考本机 `dsh-client-ui-plan/lib/client.js`）；
-  - 同步恢复 `packages/dsh-plugin/package.json` 的 `./client` 导出与 `dsh.client` 清单声明（Phase 2 期间按 Review 建议暂隐，待构建产出 `lib/client.js` 后恢复）。
-- [ ] **Phase 4：跨模型联合验收与开源打包**
-  - Codex (`gpt-6.2-astra`, `max`) + Claude (`claude-opus-5-5`, `xhigh`) 联合走查；补齐中英双语 README（`README.md` / `README.zh-CN.md`）与 `dsh.bundle` + `dsh.client` 清单校验，本机真机端到端验收。
+- [x] **Phase 3（已完成）：前端胶囊与 X 光诊断台 (`packages/dsh-plugin/src/client`)**
+  - 已由 **Claude (`claude-fable-5-2`, `high`)** 完成前端状态管理（SSE 实时流 + 断线重连 + 活跃会话 / 焦点心跳租约）与 X 光色块条/抽屉交互架构设计；
+  - 已由 **Claude (`claude-opus-5-5`, `xhigh`)** 实现原生输入框状态胶囊（`conversation.composer.dock`，`id: 'cacheline', order: 2`）、原生右侧 3 页签抽屉（`ctx.sidebarRightTabs` + `sidebar.right.pane.tab` / `tab.title`：前缀 X 光 / 续命与账本 / 健康榜）、零直接 `ctx` 的 Inject Factory、327 条中英双语文案（`zh` / `en` 键完全对齐），以及面向 `window.__ModuleLoader__.load` 的 classic-script 浏览器产物打包器与纯度体检脚本；
+  - 恢复并补齐 `packages/dsh-plugin/package.json` 的 `./client` 导出与 `dsh.client` 清单声明。
+- [x] **Phase 4（已完成）：跨模型联合验收与开源打包**
+  - 已由 **Codex (`gpt-6.2-astra`, `max`)** + **Claude (`claude-opus-5-5`, `xhigh`)** 对照本机真实 DSH `0.2.2-rc.5` 源码完成双路只读深度评审，并在两波修复中彻底根治全部 P0/P1/P2 缺陷（包括过期缓存手动续命止损守卫、风险绑定动态片段放行与作用域撤销、CSS Modules `.dshcl_<hash>_*` 隔离与单份内联、`DisclosureRow` 严格受控属性对齐 rc.5、多标签页焦点 `ownerId+generation` 防误释放、`hostInstanceId+revision+policyRevision` 并发秩序、以及快照提示词脱敏）；
+  - 全仓库通过 **`pnpm typecheck` + `pnpm build`（含 `check:client` 纯度/大小/CSS 隔离体检，`lib/client.js` 154,064 B / 17,309 B CSS 76 个隔离类）+ `pnpm test`（186/186 全绿：51 core + 135 dsh-plugin）**；
+  - 已补齐根仓库与子包的 MIT `LICENSE` 与中英双语 `README.md` / `README.zh-CN.md`，验证 `@dsh-cacheline/core@0.1.0` 与 `dsh-cacheline@0.1.0` 真实 `pnpm pack` 产物完整（含 `workspace:* -> 0.1.0` 自动重写、必需 peer `@deepseek-ai/dsh-llm`、`cordis.patch.yml`、`lib/host/*`、`lib/client.js`），并通过 **本机真实 DSH `0.2.2-rc.5` 宿主 + 客户端联合端到端挂载 / 实时同步 / 热重载 / 零泄漏卸载冒烟实测**。
 
 ---
 

@@ -51,6 +51,7 @@ export interface KeepaliveRunnerOptions {
   readonly coordinator: KeepaliveCoordinator
   readonly getReplaySnapshot: (sessionId: string) => ReplaySnapshot | undefined
   readonly onProbeSettled: (event: ProbeSettledEvent) => void
+  readonly onProbeStarted?: () => void
   readonly now?: () => number
   readonly tickIntervalMs?: number
   readonly probeTimeoutMs?: number
@@ -245,6 +246,7 @@ export class KeepaliveRunner {
         let result: ProbeExecutionResult = { status: 'error' }
         let event: ProbeSettledEvent
         try {
+          this.options.onProbeStarted?.()
           result = await this.streamProbe(latestSnapshot, maintenanceSignal, callerSignal)
         } finally {
           const settledAtMs = this.now()

@@ -1,6 +1,7 @@
 import { DEFAULT_KEEPALIVE_CONFIG } from '@dsh-cacheline/core'
-import type { CachelineActionPayload, CachelineStateSnapshot, FocusHeartbeatPayload } from '../shared/protocol.js'
+import type { CachelineActionPayload, CachelineStateSnapshot, FocusHeartbeatPayload, FocusHeartbeatResponse } from '../shared/protocol.js'
 import { CACHELINE_ROUTES } from '../shared/routes.js'
+import { isApprovalRequest, isOptionalSourcePlugin } from './approvals.js'
 import type { DshConnectionFetchRoute, DshConnectionService } from './dsh-types.js'
 import type { CachelineHostRuntime } from './runtime.js'
 import { isValidProviderOverride } from './storage.js'
@@ -25,13 +26,19 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
 }
 
+function optionalSequence(value: unknown): boolean {
+  return value === undefined || (isNonNegativeNumber(value) && Number.isSafeInteger(value))
+}
+
 function isFocusHeartbeat(value: unknown): value is FocusHeartbeatPayload {
   return isRecord(value)
-    && hasOnlyFields(value, 'sessionId', 'focused', 'visible', 'leaseTtlMs')
+    && hasOnlyFields(value, 'sessionId', 'focused', 'visible', 'leaseTtlMs', 'ownerId', 'generation')
     && (value.sessionId === null || typeof value.sessionId === 'string')
     && typeof value.focused === 'boolean'
     && typeof value.visible === 'boolean'
     && (value.leaseTtlMs === undefined || (isFiniteNumber(value.leaseTtlMs) && value.leaseTtlMs > 0))
+    && (value.ownerId === undefined || isNonEmptyString(value.ownerId))
+    && optionalSequence(value.generation)
 }
 
 function isAction(value: unknown): value is CachelineActionPayload {
@@ -49,13 +56,19 @@ function isAction(value: unknown): value is CachelineActionPayload {
     case 'set-preserve-suffix':
       return hasOnlyFields(fields, 'preserveSuffixPrecedence') && typeof fields.preserveSuffixPrecedence === 'boolean'
     case 'approve-dynamic-section':
+      return hasOnlyFields(fields, 'sectionName', 'sessionId', 'sourcePlugin', 'reviewedRiskLevel', 'reviewedRiskReasons', 'switchModeTo')
+        && isApprovalRequest(fields)
     case 'revoke-dynamic-section':
-      return hasOnlyFields(fields, 'sectionName') && isNonEmptyString(fields.sectionName)
+      return hasOnlyFields(fields, 'sectionName', 'sourcePlugin') && isNonEmptyString(fields.sectionName)
+        && isOptionalSourcePlugin(fields.sourcePlugin)
+    case 'undo-approval':
+      return hasOnlyFields(fields, 'undoToken') && isNonEmptyString(fields.undoToken)
     case 'update-keepalive-config':
-      return hasOnlyFields(fields, 'patch') && isRecord(fields.patch)
+      return hasOnlyFields(fields, 'patch', 'expectedPolicyRevision') && optionalSequence(fields.expectedPolicyRevision) && isRecord(fields.patch)
         && Object.entries(fields.patch).every(([key, setting]) => Object.hasOwn(DEFAULT_KEEPALIVE_CONFIG, key) && isFiniteNumber(setting))
     case 'set-provider-overrides':
-      return hasOnlyFields(fields, 'overrides') && Array.isArray(fields.overrides) && fields.overrides.every(isValidProviderOverride)
+      return hasOnlyFields(fields, 'overrides', 'expectedPolicyRevision') && optionalSequence(fields.expectedPolicyRevision)
+        && Array.isArray(fields.overrides) && fields.overrides.every(isValidProviderOverride)
     case 'reset-circuit':
     case 'trigger-keepalive':
       return hasOnlyFields(fields, 'sessionId') && isNonEmptyString(fields.sessionId)
@@ -242,8 +255,8 @@ export function registerCachelineHttpBridge(
       async fetch(request) {
         const payload = await readJson(request)
         if (!isFocusHeartbeat(payload)) return badRequest('Invalid Cacheline focus heartbeat')
-        runtime.handleFocusHeartbeat(payload)
-        return Response.json({ ok: true, state: runtime.getSnapshot() })
+        const response: FocusHeartbeatResponse = { ok: true, ...runtime.handleFocusHeartbeat(payload) }
+        return Response.json(response)
       },
     },
     {

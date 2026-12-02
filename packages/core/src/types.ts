@@ -89,6 +89,16 @@ export interface SectionRisk {
   readonly reasons: readonly SectionRiskReason[]
 }
 
+export interface DynamicSectionApproval {
+  readonly sectionName: string
+  /** Contributor plugin identity when reviewed; null/undefined means unattributed/built-in. */
+  readonly sourcePlugin?: string | null
+  /** Maximum risk level reviewed and approved. */
+  readonly approvedRiskLevel: SectionRiskLevel
+  /** Sorted unique risk reason codes present at review time. */
+  readonly approvedRiskReasons: readonly SectionRiskReasonCode[]
+}
+
 export interface PromptSection {
   readonly name: string
   /** DSH assembly text, or exact rendered text if no variable table is supplied. */
@@ -116,6 +126,7 @@ export interface PromptPolicy {
   readonly mode?: PromptMode
   readonly preserveSuffixPrecedence?: boolean
   readonly approvedDynamicSections?: readonly string[]
+  readonly approvedDynamicSectionRules?: readonly DynamicSectionApproval[]
   /** Additional immovable anchors. DSH built-ins are always protected. */
   readonly protectedAnchors?: readonly string[]
   /** Additional tail anchors before which dynamic sections are placed. */
@@ -349,6 +360,12 @@ export interface SessionCountdown {
   readonly dueAtMs: number | null
   readonly expiresAtMs: number | null
   readonly remainingMs: number | null
+}
+
+export interface ManualProbeEvaluation {
+  readonly eligible: boolean
+  readonly reason: SessionBlockReason | 'allowed'
+  readonly economics: KeepaliveEconomics | null
 }
 
 export interface SessionEvaluation extends SessionCountdown {

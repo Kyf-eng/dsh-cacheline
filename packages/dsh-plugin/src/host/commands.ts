@@ -182,9 +182,11 @@ export function createCachelineCommand(runtime: CachelineHostRuntime): DshComman
         case 'undo': {
           if (!argument) return usage(`${subcommand} <sectionName>`)
           const approved = subcommand === 'approve'
-          const type = approved ? 'approve-dynamic-section' : 'revoke-dynamic-section'
+          const payload: CachelineActionPayload = approved
+            ? { type: 'approve-dynamic-section', sectionName: argument, sessionId }
+            : { type: 'revoke-dynamic-section', sectionName: argument }
           const message = approved ? `Approved override for ${argument}.` : `Revoked override for ${argument}.`
-          return runAction(runtime, signal, { type, sectionName: argument }, message)
+          return runAction(runtime, signal, payload, message)
         }
         case 'board':
           return argument ? usage('board') : success(formatBoard(runtime.getSnapshot().healthBoard))

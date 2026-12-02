@@ -1,6 +1,7 @@
 import { DEFAULT_KEEPALIVE_CONFIG } from '@dsh-cacheline/core'
 import type { KeepaliveState, LedgerState, ProviderProfileOverride } from '@dsh-cacheline/core'
 import type { CachelinePolicyView } from '../shared/protocol.js'
+import { normalizeApprovalFields } from './approvals.js'
 import type { DshKvUnit, DshStorageService } from './dsh-types.js'
 
 export interface PersistedCachelineState {
@@ -11,11 +12,6 @@ export interface PersistedCachelineState {
 }
 
 type GetState = () => PersistedCachelineState
-interface Waiter {
-  readonly targetRevision: number
-  readonly resolve: () => void
-  readonly reject: (error: unknown) => void
-}
 
 const SAVE_DELAY_MS = 250
 const RETRY_DELAY_MS = 1_000
@@ -115,8 +111,7 @@ function normalizePersistedState(value: unknown): PersistedCachelineState | null
     !isRecord(policy)
     || (policy.mode !== 'observe-only' && policy.mode !== 'safe-context-only' && policy.mode !== 'with-approved-overrides')
     || typeof policy.preserveSuffixPrecedence !== 'boolean'
-    || !Array.isArray(policy.approvedDynamicSections)
-    || !policy.approvedDynamicSections.every(section => typeof section === 'string')
+    || (policy.approvedSectionRules === undefined && !Array.isArray(policy.approvedDynamicSections))
     || !Array.isArray(policy.providerOverrides)
     || !isKeepaliveConfig(policy.keepaliveConfig)
     || !isRecord(keepalive) || keepalive.version !== 1 || !isKeepaliveConfig(keepalive.config)
@@ -143,7 +138,7 @@ function normalizePersistedState(value: unknown): PersistedCachelineState | null
     policy: {
       mode: policy.mode,
       preserveSuffixPrecedence: policy.preserveSuffixPrecedence,
-      approvedDynamicSections: [...policy.approvedDynamicSections],
+      ...normalizeApprovalFields(policy.approvedSectionRules, policy.approvedDynamicSections),
       providerOverrides: structuredClone(validOverrides),
       keepaliveConfig: structuredClone(policy.keepaliveConfig) as CachelinePolicyView['keepaliveConfig'],
     },
@@ -156,13 +151,10 @@ export class CachelineStorage {
   private storage?: DshStorageService
   private unit?: DshKvUnit
   private opening?: Promise<DshKvUnit | null>
-  private draining?: Promise<void>
-  private dirtyRevision = 0
-  private savedRevision = 0
-  private dirtySupplier?: GetState
-  private waiters: Waiter[] = []
+  private writes: Promise<void> = Promise.resolve()
+  private pending?: { readonly getState: GetState }
+  private backgroundWriting = false
   private saveTimer?: ReturnType<typeof setTimeout>
-  private retryTimer?: ReturnType<typeof setTimeout>
   private retryCount = 0
   private closed = false
   private readonly logger?: { warn(...args: unknown[]): void }
@@ -181,10 +173,10 @@ export class CachelineStorage {
 
   /** Detach and close the currently open KV unit cleanly when the storage backend unloads. */
   async detachStorage(): Promise<void> {
-    this.clearTimers()
     try {
       await this.flush().catch(() => {})
     } finally {
+      this.clearTimer()
       this.storage = undefined
       await this.closeCurrentUnit()
     }
@@ -242,13 +234,16 @@ export class CachelineStorage {
     }
   }
 
-  /** Persist immediately and resolve once this revision (or a newer full snapshot) is durable. */
-  save(state: PersistedCachelineState): Promise<void> {
+  /** Explicit actions commit inside the write queue, before the next background supplier can read state. */
+  save(state: PersistedCachelineState, onCommitted?: () => void): Promise<void> {
     if (this.closed) return Promise.reject(new Error('Cacheline storage is closed'))
-    this.clearTimers()
-    const target = ++this.dirtyRevision
-    this.dirtySupplier = () => state
-    return this.waitForRevision(target, true)
+    const covered = this.pending
+    this.clearTimer()
+    return this.enqueue(async () => {
+      await this.write(() => state)
+      if (this.pending === covered) this.pending = undefined
+      onCommitted?.()
+    })
   }
 
   /**
@@ -257,124 +252,77 @@ export class CachelineStorage {
    */
   scheduleSave(getState: GetState): void {
     if (this.closed) return
-    this.dirtyRevision++
-    this.dirtySupplier = getState
-    if (this.saveTimer !== undefined || this.draining !== undefined) return
+    this.pending = { getState }
+    if (!this.backgroundWriting) this.scheduleDrain(SAVE_DELAY_MS)
+  }
+
+  private scheduleDrain(delay: number): void {
+    if (this.closed || !this.pending || this.saveTimer !== undefined) return
     const timer = setTimeout(() => {
       this.saveTimer = undefined
-      void this.triggerDrain(false).catch(() => {})
-    }, SAVE_DELAY_MS)
+      this.backgroundWriting = true
+      void this.drainPending().then(() => {
+        this.backgroundWriting = false
+        this.scheduleDrain(SAVE_DELAY_MS)
+      }, () => {
+        this.backgroundWriting = false
+        // write() already scheduled the bounded retry.
+      })
+    }, delay)
     this.saveTimer = timer
     ;(timer as typeof timer & { unref?: () => void }).unref?.()
   }
 
   flush(): Promise<void> {
-    this.clearTimers()
-    if (this.dirtyRevision <= this.savedRevision && !this.draining) return Promise.resolve()
-    return this.waitForRevision(this.dirtyRevision, true)
+    this.clearTimer()
+    return this.drainPending()
   }
 
   async close(): Promise<void> {
     if (this.closed) return
-    this.clearTimers()
+    this.closed = true
     try {
-      if (this.dirtyRevision > this.savedRevision || this.draining) {
-        await this.waitForRevision(this.dirtyRevision, false).catch(() => {})
-      }
+      await this.flush().catch(() => {})
     } finally {
-      this.closed = true
       this.storage = undefined
       await this.closeCurrentUnit()
     }
   }
 
-  private clearTimers(): void {
+  private clearTimer(): void {
     if (this.saveTimer !== undefined) {
       clearTimeout(this.saveTimer)
       this.saveTimer = undefined
     }
-    if (this.retryTimer !== undefined) {
-      clearTimeout(this.retryTimer)
-      this.retryTimer = undefined
-    }
   }
 
-  private waitForRevision(targetRevision: number, surfaceError: boolean): Promise<void> {
-    if (targetRevision <= this.savedRevision) return Promise.resolve()
-    return new Promise<void>((resolve, reject) => {
-      this.waiters.push({ targetRevision, resolve, reject })
-      void this.triggerDrain(surfaceError)
+  private enqueue(operation: () => Promise<void>): Promise<void> {
+    const next = this.writes.then(operation)
+    this.writes = next.catch(() => {})
+    return next
+  }
+
+  private drainPending(): Promise<void> {
+    return this.enqueue(async () => {
+      const pending = this.pending
+      if (!pending) return
+      await this.write(pending.getState)
+      if (this.pending === pending) this.pending = undefined
     })
   }
 
-  private triggerDrain(surfaceError: boolean): Promise<void> {
-    if (this.draining) return this.draining
-    this.draining = this.drainLoop(surfaceError).finally(() => {
-      this.draining = undefined
-      if (!this.closed && this.dirtyRevision > this.savedRevision && this.waiters.length > 0) {
-        void this.triggerDrain(true)
+  private async write(getState: GetState): Promise<void> {
+    try {
+      const unit = await this.ensureUnit()
+      if (unit) await unit.setGlobal(getState())
+      this.retryCount = 0
+    } catch (error) {
+      this.logger?.warn('Could not persist Cacheline state', error)
+      // Only committed background state may be retried. A rejected action is discarded.
+      if (this.pending && this.retryCount < MAX_BACKOFF_RETRIES) {
+        this.scheduleDrain(RETRY_DELAY_MS * ++this.retryCount)
       }
-    })
-    return this.draining
-  }
-
-  private async drainLoop(surfaceError: boolean): Promise<void> {
-    while (this.dirtyRevision > this.savedRevision && this.dirtySupplier) {
-      const attemptRevision = this.dirtyRevision
-      const supplier = this.dirtySupplier
-      try {
-        const unit = await this.ensureUnit()
-        if (unit) {
-          await unit.setGlobal(supplier())
-        }
-        // Absent optional backend succeeds cleanly in-memory; present backend succeeded durably.
-        this.savedRevision = Math.max(this.savedRevision, attemptRevision)
-        this.retryCount = 0
-        if (this.savedRevision >= this.dirtyRevision) {
-          this.dirtySupplier = undefined
-        }
-        this.settleWaitersUpTo(this.savedRevision)
-      } catch (error) {
-        this.logger?.warn('Could not persist Cacheline state', error)
-        // Keep dirty state intact so a newer update or close() can still retry.
-        if (this.dirtyRevision > attemptRevision) {
-          // A newer full state already arrived while this attempt failed; try the newer state immediately!
-          continue
-        }
-        if (surfaceError || this.waiters.length > 0) {
-          this.rejectWaitersUpTo(attemptRevision, error)
-        }
-        if (!this.closed && this.retryCount < MAX_BACKOFF_RETRIES && this.retryTimer === undefined) {
-          this.retryCount++
-          const delay = RETRY_DELAY_MS * this.retryCount
-          const timer = setTimeout(() => {
-            this.retryTimer = undefined
-            void this.triggerDrain(false).catch(() => {})
-          }, delay)
-          this.retryTimer = timer
-          ;(timer as typeof timer & { unref?: () => void }).unref?.()
-        }
-        return
-      }
+      throw error
     }
-    this.settleWaitersUpTo(this.savedRevision)
-  }
-
-  private settleWaitersUpTo(revision: number): void {
-    const remaining: Waiter[] = []
-    for (const waiter of this.waiters) {
-      if (waiter.targetRevision <= revision) waiter.resolve()
-      else remaining.push(waiter)
-    }
-    this.waiters = remaining
-  }
-
-  private rejectWaitersUpTo(revision: number, error: unknown): void {
-    const remaining: Waiter[] = []
-    for (const waiter of this.waiters) {
-      if (waiter.targetRevision <= revision) waiter.reject(error)
-      else remaining.push(waiter)
-    }
-    this.waiters = remaining
   }
 }

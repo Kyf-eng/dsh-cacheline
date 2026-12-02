@@ -13,6 +13,7 @@ import {
 import type {
   BlameReport,
   CompiledPrompt,
+  CompiledSection,
   ExplicitBreakpoint,
   KeepaliveConfig,
   PromptSection,
@@ -28,8 +29,14 @@ import type {
   CachelinePolicyView,
   CachelineStateSnapshot,
   FocusHeartbeatPayload,
+  FocusHeartbeatResponse,
+  SessionSectionView,
 } from '../shared/protocol.js'
 import { CACHELINE_KEEPALIVE_PURPOSE } from '../shared/routes.js'
+import {
+  approvalFields, isApprovalRequest, isOptionalSourcePlugin, normalizeApprovalFields, prepareApproval, prepareApprovalUndo,
+  type ApprovalUndoRecord,
+} from './approvals.js'
 import type {
   DshAgent,
   DshAgentsService,
@@ -59,7 +66,7 @@ export function createDefaultPolicy(config: CachelinePluginConfig = {}): Cacheli
   return {
     mode: config.mode ?? 'safe-context-only',
     preserveSuffixPrecedence: config.preserveSuffixPrecedence ?? true,
-    approvedDynamicSections: [...config.approvedDynamicSections ?? []],
+    ...normalizeApprovalFields(config.approvedSectionRules, config.approvedDynamicSections),
     providerOverrides: structuredClone(config.providerOverrides ?? []),
     keepaliveConfig: config.keepaliveConfig
       ? { ...DEFAULT_KEEPALIVE_CONFIG, ...config.keepaliveConfig }
@@ -104,9 +111,25 @@ interface SessionState {
   generation: number
   isGenerating: boolean
   assembly?: PromptAssembly
+  liveSections?: readonly CompiledSection[]
   turn?: CapturedTurn
   lastProbeAtMs?: number
   lastProbeError?: string
+}
+
+function rememberBounded<T>(entries: Map<string, T>, key: string, value: T, limit: number): void {
+  entries.delete(key)
+  entries.set(key, value)
+  if (entries.size > limit) entries.delete(entries.keys().next().value!)
+}
+
+function sectionView(section: CompiledSection): SessionSectionView {
+  const { name, originalIndex, startByte, endByte, zone, volatility, reorderSafe, complete, sourcePlugin, risk } = section
+  return {
+    name, originalIndex, startByte, endByte, zone, volatility, reorderSafe, complete, sourcePlugin,
+    risk: { level: risk.level, reasons: risk.reasons.map(({ code }) => ({ code })) },
+    variables: section.variables.map(({ name, startByte, endByte }) => ({ name, startByte, endByte })),
+  }
 }
 
 const STREAM_DRAIN_TIMEOUT_MS = 2_000
@@ -178,13 +201,22 @@ export class CachelineHostRuntime {
   private readonly now: () => number
   private readonly storage: CachelineStorage
   private readonly coordinator: KeepaliveCoordinator
-  private readonly ledger = new CachelineLedger()
+  private ledger = new CachelineLedger()
+  /** Account for events arriving while a ledger reset is being written. */
+  private stagedLedger?: CachelineLedger
   private readonly runner: KeepaliveRunner
   private readonly sessions = new Map<string, SessionState>()
   private readonly listeners = new Set<StateListener>()
   private readonly activeStreams = new Set<Promise<void>>()
+  private readonly hostInstanceId = crypto.randomUUID()
+  private stateRevision = 1
+  private policyRevision = 1
+  private readonly approvalUndos = new Map<string, ApprovalUndoRecord>()
+  private readonly focusOwnerGenerations = new Map<string, number>()
+  private mutations: Promise<void> = Promise.resolve()
   private policy: CachelinePolicyView
-  private focus?: { readonly sessionId: string; readonly expiresAtMs: number }
+  private focus?: { readonly sessionId: string; readonly expiresAtMs: number; readonly ownerId?: string; readonly generation?: number }
+  private focusExpiryTimer?: ReturnType<typeof setTimeout>
   private isLoopRequest?: LoopRequestPredicate
   private loopPredicateLoad?: Promise<LoopRequestPredicate>
   private initialization?: Promise<void>
@@ -207,6 +239,7 @@ export class CachelineHostRuntime {
         return session?.turn?.generation === session?.generation ? session?.turn : undefined
       },
       onProbeSettled: event => this.recordProbe(event),
+      onProbeStarted: () => this.notify(),
       now: this.now,
       logger: options.logger,
     })
@@ -226,7 +259,8 @@ export class CachelineHostRuntime {
     this.storage.attachStorage(storage)
     // If init() has not run yet, init() itself will load from the attached storage.
     if (!this.initialization) return Promise.resolve()
-    this.storageRestore = (this.storageRestore ?? Promise.resolve()).then(async () => {
+    this.storageRestore = this.enqueueMutation(async () => {
+      await this.init()
       if (this.disposal || this.hasLocalMutations) return
       const saved = await this.storage.load()
       if (this.disposal || this.hasLocalMutations || !saved) return
@@ -238,7 +272,7 @@ export class CachelineHostRuntime {
 
   /** Flush pending state and detach the storage backend when Cordis unloads `storage-json`. */
   detachStorage(): Promise<void> {
-    return this.storage.detachStorage()
+    return this.enqueueMutation(() => this.storage.detachStorage())
   }
 
   /** Stop new probe admission and abort all active probes immediately (used before draining commands). */
@@ -250,6 +284,7 @@ export class CachelineHostRuntime {
     this.coordinator.importState(saved.keepalive)
     this.ledger.importState(saved.ledger)
     this.policy = { ...structuredClone(saved.policy), keepaliveConfig: this.coordinator.getConfig() }
+    this.policyRevision++
   }
 
   private async initialize(): Promise<void> {
@@ -259,20 +294,28 @@ export class CachelineHostRuntime {
       this.isLoopRequest ? Promise.resolve(this.isLoopRequest) : this.resolveLoopPredicate(),
     ])
     if (this.disposal) return
+    let changed = false
     if (saved && !this.hasLocalMutations) {
       this.applyPersistedState(saved)
+      changed = true
     }
-    for (const { id } of this.options.sessions.list()) this.getSession(id)
+    for (const { id } of this.options.sessions.list()) {
+      if (!this.sessions.has(id)) {
+        this.getSession(id)
+        changed = true
+      }
+    }
     for (const agent of this.options.agents.list()) {
-      this.setGenerating(agent.session.id, agent.status === 'running')
+      if (this.setGenerating(agent.session.id, agent.status === 'running')) changed = true
     }
     this.runner.start()
-    this.notify()
+    if (changed) this.notify()
   }
 
-  private async readyForMutation(): Promise<void> {
-    await this.init()
-    if (this.storageRestore) await this.storageRestore
+  private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.mutations.then(operation)
+    this.mutations = next.then(() => {}, () => {})
+    return next
   }
 
   private resolveLoopPredicate(): Promise<LoopRequestPredicate> {
@@ -291,14 +334,15 @@ export class CachelineHostRuntime {
     if (this.disposal) return assembled
 
     const { sections, variables } = assembled
-    const { mode, preserveSuffixPrecedence, approvedDynamicSections } = this.policy
-    const policy = { mode, preserveSuffixPrecedence, approvedDynamicSections }
+    const { mode, preserveSuffixPrecedence, approvedSectionRules } = this.policy
+    const policy = { mode, preserveSuffixPrecedence, approvedDynamicSectionRules: approvedSectionRules }
     try {
       let compiled: CompiledPrompt
       try {
         compiled = compilePrompt(sections, [], { ...policy, variables })
       } catch {
-        compiled = compilePrompt(sections, [], policy)
+        // An unresolved template cannot establish the risk of its expanded contents.
+        compiled = compilePrompt(sections, [], { ...policy, mode: 'observe-only' })
       }
 
       if (compiled.reordered) {
@@ -308,11 +352,15 @@ export class CachelineHostRuntime {
       }
       const sessionId = context.agent?.session.id
       if (sessionId) {
-        this.getSession(sessionId).assembly = {
+        const isNew = !this.sessions.has(sessionId)
+        const session = this.getSession(sessionId)
+        session.liveSections = compiled.sections
+        session.assembly = {
           sections: sections.map(section => ({ ...section })),
           variables: { ...variables },
           compiled,
         }
+        if (isNew) this.notify()
       }
     } catch (error) {
       this.options.logger?.warn('Could not compile the Cacheline prompt', error)
@@ -395,7 +443,7 @@ export class CachelineHostRuntime {
         messages: snapshotMessages,
       })
       const blame = previous
-        ? diffTurnSnapshots(previous.latestTurnSnapshot, latestTurnSnapshot, { pricing: profile.pricing ?? undefined })
+        ? diffTurnSnapshots(previous.latestTurnSnapshot, latestTurnSnapshot, { pricing: profile.verified && profile.pricing ? profile.pricing : undefined })
         : null
       const toolDrift = previous ? detectToolSchemaDrift(previous.request.tools ?? [], tools ?? []) : null
       turn = {
@@ -410,9 +458,15 @@ export class CachelineHostRuntime {
         breakpoints: planExplicitBreakpoints(compiled, profile),
       }
       this.coordinator.recordTurnSnapshot(marker, profile)
-      if (blame) this.ledger.recordBlame(blame)
+      if (blame) {
+        this.ledger.recordBlame(blame)
+        this.stagedLedger?.recordBlame(blame)
+        this.scheduleSave()
+      }
+      session.liveSections = compiled.sections
       session.turn = turn
       this.hasLocalMutations = true
+      this.notify()
     } catch (error) {
       this.options.logger?.warn('Could not capture the Cacheline turn', error)
       return next()
@@ -431,7 +485,9 @@ export class CachelineHostRuntime {
           yield chunk
         }
       } finally {
-        runtime.ledger.recordTurn({ sessionId, usage, profile: turn.profile })
+        const entry = { sessionId, usage, profile: turn.profile }
+        runtime.ledger.recordTurn(entry)
+        runtime.stagedLedger?.recordTurn(entry)
         if (runtime.sessions.get(sessionId) === session && session.generation === generation) {
           if (usage) runtime.coordinator.recordTurnSnapshot({ ...marker, usage }, turn.profile)
           const providerHitRate = computeProviderHitRate(usage)
@@ -450,180 +506,277 @@ export class CachelineHostRuntime {
 
   handleAgentStatus(agent: DshAgent, status: DshAgentStatus): void {
     if (this.disposal) return
-    this.setGenerating(agent.session.id, status === 'running')
-    this.notify()
+    if (this.setGenerating(agent.session.id, status === 'running')) this.notify()
   }
 
   handleSessionEvent(session: DshSession, event: DshSessionEvent): void {
     if (this.disposal || (event.type !== 'turn/start' && event.type !== 'turn/end')) return
-    this.setGenerating(session.id, event.type === 'turn/start' || this.options.agents.get(session.id)?.status === 'running')
-    this.notify()
+    const generating = event.type === 'turn/start' || this.options.agents.get(session.id)?.status === 'running'
+    if (this.setGenerating(session.id, generating)) this.notify()
   }
 
   handleSessionDisposed(session: DshSession): void {
     if (this.disposal) return
     this.sessions.delete(session.id)
     this.coordinator.removeSession(session.id)
-    if (this.focus?.sessionId === session.id) this.focus = undefined
+    if (this.focus?.sessionId === session.id) this.clearFocus()
     this.hasLocalMutations = true
     this.scheduleSave()
     this.notify()
   }
 
-  handleFocusHeartbeat({ sessionId, focused, visible, leaseTtlMs }: FocusHeartbeatPayload): void {
-    if (this.disposal) return
-    if (sessionId && focused === true && visible === true) {
-      // Ignore stale heartbeats for unknown or already-disposed sessions.
-      if (!this.isKnownSession(sessionId)) {
-        if (this.focus?.sessionId === sessionId) {
-          this.coordinator.clearFocusLease(sessionId)
-          this.focus = undefined
-          this.notify()
-        }
-        return
+  private getEffectiveFocusedSessionId(now: number): string | null {
+    return this.focus && now <= this.focus.expiresAtMs ? this.focus.sessionId : null
+  }
+
+  private clearFocus(): void {
+    this.coordinator.clearFocusLease()
+    this.focus = undefined
+    clearTimeout(this.focusExpiryTimer)
+    this.focusExpiryTimer = undefined
+  }
+
+  private scheduleFocusExpiry(now: number): void {
+    clearTimeout(this.focusExpiryTimer)
+    if (!this.focus) return
+    const timer = setTimeout(() => {
+      const currentTime = this.now()
+      if (this.getEffectiveFocusedSessionId(currentTime) !== null) {
+        this.scheduleFocusExpiry(currentTime)
+      } else {
+        this.clearFocus()
+        this.notify()
       }
-      const ttl = Number.isFinite(leaseTtlMs) ? Math.min(60_000, Math.max(5_000, leaseTtlMs!)) : 25_000
-      const expiresAtMs = this.now() + ttl
-      this.getSession(sessionId)
-      this.coordinator.updateFocusLease(sessionId, { focused, visible, expiresAtMs })
-      this.focus = { sessionId, expiresAtMs }
-    } else {
-      this.coordinator.clearFocusLease(sessionId ?? undefined)
-      if (sessionId === null || this.focus?.sessionId === sessionId) this.focus = undefined
+    }, this.focus.expiresAtMs - now + 1)
+    this.focusExpiryTimer = timer
+    ;(timer as typeof timer & { unref?: () => void }).unref?.()
+  }
+
+  handleFocusHeartbeat(payload: FocusHeartbeatPayload): Omit<FocusHeartbeatResponse, 'ok'> {
+    const now = this.now()
+    const previous = this.getEffectiveFocusedSessionId(now)
+    if (!this.disposal) this.updateFocusLease(payload, now)
+    const focusedSessionId = this.getEffectiveFocusedSessionId(now)
+    if (focusedSessionId !== previous) this.notify()
+    return { focusedSessionId, expiresAtMs: focusedSessionId ? this.focus!.expiresAtMs : null, revision: this.stateRevision }
+  }
+
+  private updateFocusLease(payload: FocusHeartbeatPayload, now: number): void {
+    const { sessionId, focused, visible, ownerId, generation, leaseTtlMs } = payload
+    if (ownerId !== undefined && generation !== undefined) {
+      const last = this.focusOwnerGenerations.get(ownerId) ?? (this.focus?.ownerId === ownerId ? this.focus.generation : undefined)
+      if (last !== undefined && generation < last) return
+      rememberBounded(this.focusOwnerGenerations, ownerId, generation, 128)
     }
-    this.notify()
+    if (!sessionId || !focused || !visible) {
+      if ((ownerId === undefined || this.focus?.ownerId === ownerId) && (sessionId === null || this.focus?.sessionId === sessionId)) {
+        this.clearFocus()
+      }
+      return
+    }
+    if (!this.isKnownSession(sessionId)) {
+      if (this.focus?.sessionId === sessionId) this.clearFocus()
+      return
+    }
+    const ttl = leaseTtlMs !== undefined && Number.isFinite(leaseTtlMs) ? Math.min(60_000, Math.max(5_000, leaseTtlMs)) : 25_000
+    const expiresAtMs = now + ttl
+    this.getSession(sessionId)
+    this.coordinator.updateFocusLease(sessionId, { focused, visible, expiresAtMs })
+    this.focus = { sessionId, expiresAtMs, ownerId, generation }
+    this.scheduleFocusExpiry(now)
+  }
+
+  private assertActionActive(signal?: AbortSignal): void {
+    if (this.disposal) throw new Error('Cacheline is disposed')
+    if (signal?.aborted) throw new Error('Cacheline action cancelled')
   }
 
   async handleAction(payload: CachelineActionPayload, signal?: AbortSignal): Promise<CachelineActionResponse> {
     try {
-      if (this.disposal) throw new Error('Cacheline is disposed')
-      if (signal?.aborted) throw new Error('Cacheline action cancelled')
-      await this.readyForMutation()
-      if (this.disposal) throw new Error('Cacheline is disposed')
-      if (signal?.aborted) throw new Error('Cacheline action cancelled')
+      this.assertActionActive(signal)
       if (!isRecord(payload)) throw new TypeError('Invalid Cacheline action')
-
-      switch (payload.type) {
-        case 'set-overtime-lock': {
-          const { sessionId, enabled, expiresAtMs } = payload
-          requireNonEmptyString(sessionId, 'sessionId')
-          if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean')
-          if (expiresAtMs !== undefined && !isNonNegativeNumber(expiresAtMs)) {
-            throw new TypeError('expiresAtMs must be finite and non-negative')
-          }
-          if (enabled) {
-            if (!this.isKnownSession(sessionId)) {
-              throw new Error(`Unknown session: ${sessionId}`)
-            }
-            this.getSession(sessionId)
-          }
-          this.coordinator.setOvertimeLock(sessionId, { enabled, expiresAtMs })
-          break
-        }
-        case 'set-mode': {
-          const { mode } = payload
-          if (mode !== 'observe-only' && mode !== 'safe-context-only' && mode !== 'with-approved-overrides') {
-            throw new TypeError('Invalid Cacheline prompt mode')
-          }
-          this.policy = { ...this.policy, mode }
-          break
-        }
-        case 'set-preserve-suffix': {
-          const { preserveSuffixPrecedence } = payload
-          if (typeof preserveSuffixPrecedence !== 'boolean') {
-            throw new TypeError('preserveSuffixPrecedence must be a boolean')
-          }
-          this.policy = { ...this.policy, preserveSuffixPrecedence }
-          break
-        }
-        case 'approve-dynamic-section':
-        case 'revoke-dynamic-section': {
-          const { sectionName } = payload
-          requireNonEmptyString(sectionName, 'sectionName')
-          const approved = new Set(this.policy.approvedDynamicSections)
-          if (payload.type === 'approve-dynamic-section') approved.add(sectionName)
-          else approved.delete(sectionName)
-          this.policy = { ...this.policy, approvedDynamicSections: [...approved] }
-          break
-        }
-        case 'update-keepalive-config': {
-          const { patch } = payload
-          if (!isRecord(patch) || !Object.keys(patch).every(key => Object.hasOwn(DEFAULT_KEEPALIVE_CONFIG, key))) {
-            throw new TypeError('Invalid keepalive configuration patch')
-          }
-          this.coordinator.updateConfig(patch)
-          this.policy = { ...this.policy, keepaliveConfig: this.coordinator.getConfig() }
-          break
-        }
-        case 'set-provider-overrides': {
-          const { overrides } = payload
-          if (!Array.isArray(overrides) || !overrides.every(isValidProviderOverride)) {
-            throw new TypeError('Invalid provider overrides')
-          }
-          // Resolve and validate every active session BEFORE mutating state.
-          const resolvedBySession = new Map<string, ProviderProfile>()
-          for (const [id, { turn }] of this.sessions) {
-            if (turn) {
-              resolvedBySession.set(id, resolveProviderProfile(turn.profile.provider, turn.profile.model, overrides))
-            }
-          }
-          this.policy = { ...this.policy, providerOverrides: structuredClone(overrides) }
-          // Immediately propagate updated profiles to active turns AND coordinator!
-          for (const [id, nextProfile] of resolvedBySession) {
-            const turn = this.sessions.get(id)?.turn
-            if (!turn) continue
-            turn.profile = nextProfile
-            turn.breakpoints = planExplicitBreakpoints(turn.compiledForBreakpoints, nextProfile)
-            this.coordinator.updateSessionProfile(id, nextProfile)
-          }
-          break
-        }
-        case 'reset-circuit':
-          requireNonEmptyString(payload.sessionId, 'sessionId')
-          this.coordinator.resetCircuit(payload.sessionId)
-          break
-        case 'trigger-keepalive': {
-          requireNonEmptyString(payload.sessionId, 'sessionId')
-          const outcome = await this.runner.triggerManual(payload.sessionId, signal)
-          if (outcome.status === 'skipped') throw new Error(`Keepalive skipped (${outcome.reason})`)
-          await this.storage.flush()
-          if (outcome.status !== 'success') throw new Error(outcome.error ?? `Keepalive ${outcome.status}`)
-          return { ok: true, message: 'Keepalive probe completed', state: this.getSnapshot() }
-        }
-        case 'reset-ledger':
-          if (payload.sessionId === undefined) this.ledger.resetAll()
-          else {
-            requireNonEmptyString(payload.sessionId, 'sessionId')
-            this.ledger.resetSession(payload.sessionId)
-          }
-          break
-        default:
-          throw new TypeError('Unknown Cacheline action')
+      if (payload.type === 'trigger-keepalive') {
+        await this.init()
+        await this.storageRestore
+        this.assertActionActive(signal)
+        requireNonEmptyString(payload.sessionId, 'sessionId')
+        const outcome = await this.runner.triggerManual(payload.sessionId, signal)
+        if (outcome.status === 'skipped') throw new Error(`Keepalive skipped (${outcome.reason})`)
+        await this.storage.flush()
+        if (outcome.status !== 'success') throw new Error(outcome.error ?? `Keepalive ${outcome.status}`)
+        return { ok: true, message: 'Keepalive probe completed', state: this.getSnapshot() }
       }
-
-      this.hasLocalMutations = true
-      this.notify()
-      await this.storage.save(this.persistedState())
-      return { ok: true, state: this.getSnapshot() }
+      return await this.enqueueMutation(async () => {
+        await this.init()
+        this.assertActionActive(signal)
+        return this.commitAction(payload)
+      })
     } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof Error ? error.message : 'Cacheline action failed',
-        state: this.getSnapshot(),
-      }
+      return { ok: false, error: error instanceof Error ? error.message : 'Cacheline action failed', state: this.getSnapshot() }
     }
+  }
+
+  private async commitAction(
+    payload: Exclude<CachelineActionPayload, { type: 'trigger-keepalive' }>,
+  ): Promise<CachelineActionResponse> {
+    if ((payload.type === 'set-provider-overrides' || payload.type === 'update-keepalive-config')
+      && payload.expectedPolicyRevision !== undefined && payload.expectedPolicyRevision !== this.policyRevision) {
+      throw new Error('Policy changed concurrently; please refresh settings before saving.')
+    }
+
+    let { policy, keepalive, ledger } = this.persistedState()
+    let apply: (() => void) | undefined
+    let undoToken: string | undefined
+    let message: string | undefined
+
+    switch (payload.type) {
+      case 'set-overtime-lock': {
+        const { sessionId, enabled, expiresAtMs } = payload
+        requireNonEmptyString(sessionId, 'sessionId')
+        if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean')
+        if (expiresAtMs !== undefined && !isNonNegativeNumber(expiresAtMs)) {
+          throw new TypeError('expiresAtMs must be finite and non-negative')
+        }
+        if (enabled && !this.isKnownSession(sessionId)) throw new Error(`Unknown session: ${sessionId}`)
+        const lock = { enabled, expiresAtMs }
+        const locks = new Map(keepalive.locks.map(entry => [entry.sessionId, entry]))
+        if (enabled) locks.set(sessionId, { sessionId, lock })
+        else locks.delete(sessionId)
+        keepalive = { ...keepalive, locks: [...locks.values()] }
+        apply = () => {
+          if (enabled && !this.isKnownSession(sessionId)) {
+            this.scheduleSave()
+            return
+          }
+          if (enabled) this.getSession(sessionId)
+          this.coordinator.setOvertimeLock(sessionId, lock)
+        }
+        break
+      }
+      case 'set-mode': {
+        const { mode } = payload
+        if (mode !== 'observe-only' && mode !== 'safe-context-only' && mode !== 'with-approved-overrides') {
+          throw new TypeError('Invalid Cacheline prompt mode')
+        }
+        policy = { ...policy, mode }
+        break
+      }
+      case 'set-preserve-suffix': {
+        const { preserveSuffixPrecedence } = payload
+        if (typeof preserveSuffixPrecedence !== 'boolean') throw new TypeError('preserveSuffixPrecedence must be a boolean')
+        policy = { ...policy, preserveSuffixPrecedence }
+        break
+      }
+      case 'approve-dynamic-section': {
+        if (!isApprovalRequest(payload)) throw new TypeError('Invalid dynamic section approval')
+        const { sectionName, sessionId } = payload
+        const sessions = sessionId === undefined ? [...this.sessions.values()] : [this.sessions.get(sessionId)]
+        const candidates = sessions.flatMap(session => session?.liveSections?.filter(section => section.name === sectionName) ?? [])
+        const approved = prepareApproval(policy, payload, candidates)
+        policy = approved.policy
+        const token = crypto.randomUUID()
+        undoToken = token
+        apply = () => rememberBounded(this.approvalUndos, token, approved.record, 64)
+        break
+      }
+      case 'revoke-dynamic-section': {
+        const { sectionName, sourcePlugin } = payload
+        requireNonEmptyString(sectionName, 'sectionName')
+        if (!isOptionalSourcePlugin(sourcePlugin)) throw new TypeError('Invalid sourcePlugin')
+        const remaining = policy.approvedSectionRules.filter(rule => rule.sectionName !== sectionName
+          || (sourcePlugin !== undefined && (rule.sourcePlugin ?? null) !== sourcePlugin))
+        policy = { ...policy, ...approvalFields(remaining) }
+        break
+      }
+      case 'undo-approval': {
+        const record = this.approvalUndos.get(payload.undoToken)
+        const undone = record && prepareApprovalUndo(policy, record)
+        if (!undone) {
+          this.approvalUndos.delete(payload.undoToken)
+          throw new Error('Undo token is no longer valid')
+        }
+        policy = undone.policy
+        message = undone.message
+        apply = () => { this.approvalUndos.delete(payload.undoToken) }
+        break
+      }
+      case 'update-keepalive-config': {
+        const { patch } = payload
+        if (!isRecord(patch) || !Object.keys(patch).every(key => Object.hasOwn(DEFAULT_KEEPALIVE_CONFIG, key))) {
+          throw new TypeError('Invalid keepalive configuration patch')
+        }
+        const config = new KeepaliveCoordinator({ ...keepalive.config, ...patch }).getConfig()
+        policy = { ...policy, keepaliveConfig: config }
+        keepalive = { ...keepalive, config }
+        apply = () => this.coordinator.updateConfig(config)
+        break
+      }
+      case 'set-provider-overrides': {
+        const { overrides } = payload
+        if (!Array.isArray(overrides) || !overrides.every(isValidProviderOverride)) throw new TypeError('Invalid provider overrides')
+        const providerOverrides = structuredClone(overrides)
+        policy = { ...policy, providerOverrides }
+        apply = () => {
+          for (const [id, { turn }] of this.sessions) {
+            if (!turn) continue
+            const profile = resolveProviderProfile(turn.profile.provider, turn.profile.model, providerOverrides)
+            turn.profile = profile
+            turn.breakpoints = planExplicitBreakpoints(turn.compiledForBreakpoints, profile)
+            this.coordinator.updateSessionProfile(id, profile)
+          }
+        }
+        break
+      }
+      case 'reset-circuit': {
+        requireNonEmptyString(payload.sessionId, 'sessionId')
+        apply = () => this.coordinator.resetCircuit(payload.sessionId)
+        break
+      }
+      case 'reset-ledger': {
+        const reset = new CachelineLedger()
+        reset.importState(ledger)
+        if (payload.sessionId === undefined) reset.resetAll()
+        else {
+          requireNonEmptyString(payload.sessionId, 'sessionId')
+          reset.resetSession(payload.sessionId)
+        }
+        ledger = reset.exportState()
+        this.stagedLedger = reset
+        apply = () => { this.ledger = reset }
+        break
+      }
+      default:
+        throw new TypeError('Unknown Cacheline action')
+    }
+
+    try {
+      await this.storage.save({ version: 1, policy, keepalive, ledger }, () => {
+        if (this.policy !== policy) this.policyRevision++
+        this.policy = policy
+        apply?.()
+        this.stagedLedger = undefined
+        this.hasLocalMutations = true
+        this.notify()
+      })
+    } finally {
+      this.stagedLedger = undefined
+    }
+    return { ok: true, ...(undoToken && { undoToken }), ...(message && { message }), state: this.getSnapshot() }
   }
 
   /** Returns all tracked sessions, focused first, or only the matching session for a supplied ID. */
   getSnapshot(sessionId?: string): CachelineStateSnapshot {
     const generatedAtMs = this.now()
-    const focusedSessionId = this.focus && generatedAtMs <= this.focus.expiresAtMs ? this.focus.sessionId : null
+    const focusedSessionId = this.getEffectiveFocusedSessionId(generatedAtMs)
     const entries = [...this.sessions].filter(([id]) => sessionId === undefined || id === sessionId)
     entries.sort(([left], [right]) => Number(right === focusedSessionId) - Number(left === focusedSessionId)
       || left.localeCompare(right))
     const locks = new Map(this.coordinator.exportState().locks.map(({ sessionId, lock }) => [sessionId, lock]))
     return structuredClone({
       version: 1,
+      hostInstanceId: this.hostInstanceId,
+      revision: this.stateRevision,
+      policyRevision: this.policyRevision,
       generatedAtMs,
       policy: this.policy,
       globalLedger: this.ledger.getGlobalSummary(),
@@ -638,11 +791,12 @@ export class CachelineHostRuntime {
           latestGeneration: turn?.generation ?? null,
           isGenerating: session.isGenerating,
           evaluation: this.coordinator.evaluateSession(id, generatedAtMs),
+          manualProbe: this.coordinator.evaluateManualProbe(id, generatedAtMs),
           overtimeLock: locks.get(id) ?? null,
           ledger: this.ledger.getSessionSummary(id),
           latestBlame: turn?.blame ?? null,
           latestToolDrift: turn?.toolDrift ?? null,
-          latestSections: turn?.sections ?? [],
+          latestSections: turn?.sections.map(sectionView) ?? [],
           latestBreakpoints: turn?.breakpoints ?? [],
           lastProbeAtMs: session.lastProbeAtMs ?? null,
           lastProbeError: session.lastProbeError ?? null,
@@ -662,8 +816,10 @@ export class CachelineHostRuntime {
   }
 
   private async disposeInternal(): Promise<void> {
+    clearTimeout(this.focusExpiryTimer)
     try {
       await this.runner.dispose()
+      await this.mutations
       // Give any finishing ordinary streams a brief window to record final usage before flushing storage.
       if (this.activeStreams.size > 0) {
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -699,14 +855,17 @@ export class CachelineHostRuntime {
     return session
   }
 
-  private setGenerating(sessionId: string, generating: boolean): void {
+  private setGenerating(sessionId: string, generating: boolean): boolean {
+    if (this.sessions.get(sessionId)?.isGenerating === generating) return false
     this.getSession(sessionId).isGenerating = generating
     this.coordinator.setGenerating(sessionId, generating)
+    return true
   }
 
   private recordProbe(event: ProbeSettledEvent): void {
     const { sessionId, generation, profile, usage, error, settledAtMs } = event
     this.ledger.recordProbe({ sessionId, profile, usage })
+    this.stagedLedger?.recordProbe({ sessionId, profile, usage })
     const session = this.sessions.get(sessionId)
     if (session?.generation === generation) {
       session.lastProbeAtMs = settledAtMs
@@ -731,6 +890,7 @@ export class CachelineHostRuntime {
   }
 
   private notify(): void {
+    this.stateRevision++
     if (this.listeners.size === 0) return
     const snapshot = this.getSnapshot()
     for (const listener of this.listeners) {

@@ -122,6 +122,20 @@ describe('providers', () => {
     expect(hasVerifiedPricing(resolved)).toBe(true)
   })
 
+  it('preserves explicit unchecked pricing, cleared prices and TTL, and inherited verification', () => {
+    const resolve = (overrides: Parameters<typeof resolveProviderProfile>[2]) =>
+      resolveProviderProfile('anthropic', 'claude-sonnet-4-5', overrides)
+    const pricing = { inputRate: 4, outputRate: 15, cacheReadRate: 0.4, cacheWriteRate: 5 }
+    expect(resolve([{ verified: false }])).toMatchObject({ verified: false, pricingSource: 'unverified' })
+    expect(resolve([{ pricing, verified: false }])).toMatchObject({ pricing, verified: false, pricingSource: 'unverified' })
+    expect(resolve([{ pricing: null, ttlMs: null, verified: true }])).toMatchObject({
+      ttlKind: 'unknown', ttlMs: null, verified: false, pricing: null, pricingSource: 'unknown',
+    })
+    expect(resolve([{ pricing }])).toMatchObject({ verified: true, pricingSource: 'user-override' })
+    expect(resolve([{ verified: false }, { verified: true }])).toMatchObject({ verified: true, pricingSource: 'user-override' })
+    expect(resolve([{ ttlKind: 'long-opaque', ttlMs: null }])).toMatchObject({ ttlMs: null, verified: true, pricingSource: 'official' })
+  })
+
   it('rejects invalid override pricing, ttlMs, and negative probeInputTokens', () => {
     expect(() => resolveProviderProfile('my-relay', 'foo', [
       { provider: 'my-relay', pricing: { inputRate: -1, outputRate: 1, cacheReadRate: 0, cacheWriteRate: 1 } },

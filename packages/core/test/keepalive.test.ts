@@ -281,6 +281,37 @@ describe('keepalive: coordinator 4 safety gates, focus lease, concurrency cap, c
     expect(coord.evaluateSession('s1', t0).reason).toBe('not-due')
   })
 
+  it('quotes manual probes without reserving and rejects an expired sliding cache before spending', () => {
+    const coord = new KeepaliveCoordinator()
+    const capturedAtMs = 1_000
+    const expiry = capturedAtMs + claude.ttlMs!
+    coord.recordTurnSnapshot({
+      sessionId: 'paid', generation: 1, capturedAtMs,
+      usage: { inputTokens: 0, outputTokens: 1, cacheWriteTokens: 100_000 },
+    }, claude)
+    const quote = coord.evaluateManualProbe('paid', expiry - 1)
+    expect(quote).toMatchObject({ eligible: true, reason: 'allowed', economics: { allowed: true } })
+    expect(quote.economics?.nextProbeCostUsd).toBeCloseTo(0.030015, 8)
+    expect(coord.evaluateManualProbe('paid', expiry - 1)).toEqual(quote)
+    for (const now of [expiry, expiry + 1_000]) {
+      expect(coord.evaluateManualProbe('paid', now)).toEqual({ eligible: false, reason: 'cache-expired', economics: null })
+      expect(coord.beginManualProbe('paid', now)).toEqual({ reason: 'cache-expired' })
+      expect(coord.evaluateSession('paid', now).consecutiveCount).toBe(0)
+    }
+  })
+
+  it('returns the same economic denial and quote used at admission', () => {
+    const coord = new KeepaliveCoordinator({ maxConsecutiveKeepalives: 0 })
+    coord.recordTurnSnapshot({
+      sessionId: 's', generation: 1, capturedAtMs: 0,
+      usage: { inputTokens: 0, outputTokens: 1, cacheWriteTokens: 100_000 },
+    }, claude)
+    expect(coord.evaluateManualProbe('s', 1)).toMatchObject({
+      eligible: false, reason: 'consecutive-limit', economics: { allowed: false, reason: 'consecutive-limit' },
+    })
+    expect(coord.beginManualProbe('s', 1)).toEqual({ reason: 'consecutive-limit' })
+  })
+
   it('supports manual probe reservation (bypassing timing/focus while still enforcing circuit/spend/concurrency) and live profile updates', () => {
     const coord = new KeepaliveCoordinator()
     const t0 = 1_000_000

@@ -1,6 +1,7 @@
 import type {
   CompiledPrompt,
   CompiledSection,
+  DynamicSectionApproval,
   ExplicitBreakpoint,
   JsonValue,
   PromptPolicy,
@@ -267,6 +268,23 @@ export function detectToolSchemaDrift(
 
 type PreparedSection = Omit<CompiledSection, 'zone' | 'startByte' | 'endByte'>
 
+const riskRank = { low: 0, medium: 1, high: 2 } as const
+
+export function isSectionApprovalSatisfied(
+  section: Pick<CompiledSection, 'name' | 'sourcePlugin' | 'risk'>,
+  rule: DynamicSectionApproval,
+): boolean {
+  return section.name === rule.sectionName && (section.sourcePlugin ?? null) === (rule.sourcePlugin ?? null)
+    && riskRank[section.risk.level] <= riskRank[rule.approvedRiskLevel]
+    && section.risk.reasons.every(({ code }) => rule.approvedRiskReasons.includes(code))
+}
+
+export function isSectionImmovable(risk: SectionRisk): boolean {
+  return risk.reasons.some(({ code }) => (
+    code === 'complete-section' || code === 'protected-anchor' || code === 'instruction-section'
+  ))
+}
+
 interface SectionCandidate {
   readonly section: PreparedSection
   readonly dynamic: boolean
@@ -342,7 +360,8 @@ export function compilePrompt<TTool extends ToolSchema = ToolSchema>(
 ): CompiledPrompt<TTool> {
   const mode = policy.mode ?? 'safe-context-only'
   const canReorder = mode !== 'observe-only' && !sections.some(section => section.complete === true)
-  const approved = new Set(mode === 'with-approved-overrides' ? policy.approvedDynamicSections : undefined)
+  const rules = policy.approvedDynamicSectionRules
+  const legacyNames = new Set(rules === undefined ? policy.approvedDynamicSections : undefined)
   const suffixAnchors = new Set([...DEFAULT_PROTECTED_SUFFIX_ANCHORS, ...policy.protectedSuffixAnchors ?? []])
 
   const candidates = sections.map((section, originalIndex): SectionCandidate => {
@@ -355,16 +374,17 @@ export function compilePrompt<TTool extends ToolSchema = ToolSchema>(
       text: rendered.text,
     }
     const risk = assessSectionRisk(resolved, policy)
-    const immovable = risk.reasons.some(({ code }) => (
-      code === 'complete-section' || code === 'protected-anchor' || code === 'instruction-section'
-    ))
+    const candidate = { ...resolved, originalIndex, risk, variables: rendered.variables }
+    const approved = mode === 'with-approved-overrides' && (rules === undefined
+      ? legacyNames.has(section.name)
+      : rules.some(rule => isSectionApprovalSatisfied(candidate, rule)))
     const blocksPreceding = backwardPositionalReference.test(resolved.text)
     const blocksFollowing = forwardPositionalReference.test(resolved.text)
     const safeContext = section.volatility === 'dynamic-context' && section.reorderSafe === true && risk.level !== 'high'
 
     return {
-      section: { ...resolved, originalIndex, risk, variables: rendered.variables },
-      dynamic: !immovable && (safeContext || approved.has(section.name)),
+      section: candidate,
+      dynamic: !isSectionImmovable(risk) && (safeContext || approved),
       suffixAnchor: suffixAnchors.has(section.name),
       blocksPreceding,
       blocksFollowing,

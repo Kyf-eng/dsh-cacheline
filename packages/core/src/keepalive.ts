@@ -8,6 +8,7 @@ import type {
   KeepaliveEconomicsReason,
   KeepaliveState,
   KeepaliveTurnSnapshot,
+  ManualProbeEvaluation,
   OvertimeLock,
   ProbeResult,
   ProbeTicket,
@@ -317,40 +318,38 @@ export class KeepaliveCoordinator {
     const reservedSpendUsd = selected?.economics?.nextProbeCostUsd
     if (reservedSpendUsd === null || reservedSpendUsd === undefined) return null
 
-    const ticket: ProbeTicket = { id: ++this.nextTicketId, sessionId, generation: turn.snapshot.generation, startedAtMs: nowMs }
-    this.inFlight.set(sessionId, { ticket, turn, reservedSpendUsd })
-    turn.consecutiveCount++
-    return { ...ticket }
+    return this.reserveProbe(sessionId, nowMs, turn, reservedSpendUsd)
   }
 
   /**
-   * Reserve a ticket for an explicit user-triggered probe. Bypasses timing,
-   * focus, and auto-disabled gates while still enforcing idle/generation
-   * freshness, circuit breaker, concurrency cap, and anti-loss economics.
+   * Quote an explicit probe without reserving spend. The automatic scheduling
+   * window and focus lease do not apply, but a sliding cache must still be live.
    */
-  beginManualProbe(
-    sessionId: string,
-    nowMs: number,
-  ): { readonly ticket: ProbeTicket } | { readonly reason: SessionBlockReason } {
+  evaluateManualProbe(sessionId: string, nowMs: number): ManualProbeEvaluation {
+    const blocked = (reason: SessionBlockReason): ManualProbeEvaluation => ({ eligible: false, reason, economics: null })
     const session = this.sessions.get(sessionId)
     const turn = session?.turn
-    if (!turn) return { reason: 'no-snapshot' }
-    if (session.generating) return { reason: 'generating' }
-    if (this.inFlight.has(sessionId)) return { reason: 'in-flight' }
-    if (!nonNegativeFinite(nowMs)) return { reason: 'invalid-input' }
+    if (!turn) return blocked('no-snapshot')
+    if (session.generating) return blocked('generating')
+    if (this.inFlight.has(sessionId)) return blocked('in-flight')
+    if (!nonNegativeFinite(nowMs)) return blocked('invalid-input')
     if (turn.stale || !nonNegativeFinite(turn.lastActivityMs) || nowMs < turn.lastActivityMs) {
-      return { reason: 'stale-snapshot' }
+      return blocked('stale-snapshot')
     }
-    if (this.inFlight.size >= this.config.maxConcurrentSessions) return { reason: 'concurrency-limit' }
+    const countdown = this.getSessionCountdown(sessionId, nowMs)
+    if (turn.profile.ttlKind === 'sliding' && countdown.expiresAtMs !== null && nowMs >= countdown.expiresAtMs) {
+      return blocked('cache-expired')
+    }
+    if (this.inFlight.size >= this.config.maxConcurrentSessions) return blocked('concurrency-limit')
 
     const openedAtMs = session.circuitOpenedAtMs
     if (openedAtMs !== null && nowMs - openedAtMs < this.config.circuitCooldownMs) {
-      return { reason: 'circuit-open' }
+      return blocked('circuit-open')
     }
 
     const cachedTokens = resolveCachedTokens(turn.snapshot, turn.profile)
     if (cachedTokens === null || cachedTokens < this.config.minCachedTokens) {
-      return { reason: 'insufficient-cache' }
+      return blocked('insufficient-cache')
     }
 
     const economics = evaluateKeepaliveEconomics(cachedTokens, turn.consecutiveCount, turn.profile, {
@@ -358,19 +357,32 @@ export class KeepaliveCoordinator {
       uncachedTokens: turn.profile.family === 'openai' ? 0 : turn.snapshot.usage?.inputTokens,
       priorSpendUsd: turn.spendUsd,
     })
-    if (!economics.allowed || economics.nextProbeCostUsd === null) {
-      return { reason: economics.reason === 'allowed' ? 'spend-limit' : economics.reason }
-    }
+    return { eligible: economics.allowed, reason: economics.reason, economics }
+  }
 
+  beginManualProbe(
+    sessionId: string,
+    nowMs: number,
+  ): { readonly ticket: ProbeTicket } | { readonly reason: SessionBlockReason } {
+    const { eligible, reason, economics } = this.evaluateManualProbe(sessionId, nowMs)
+    if (reason !== 'allowed') return { reason }
+    const turn = this.sessions.get(sessionId)?.turn
+    if (!turn) return { reason: 'no-snapshot' }
+    const cost = economics?.nextProbeCostUsd
+    if (!eligible || cost == null) return { reason: 'spend-limit' }
+    return { ticket: this.reserveProbe(sessionId, nowMs, turn, cost) }
+  }
+
+  private reserveProbe(sessionId: string, nowMs: number, turn: SessionTurn, reservedSpendUsd: number): ProbeTicket {
     const ticket: ProbeTicket = {
       id: ++this.nextTicketId,
       sessionId,
       generation: turn.snapshot.generation,
       startedAtMs: nowMs,
     }
-    this.inFlight.set(sessionId, { ticket, turn, reservedSpendUsd: economics.nextProbeCostUsd })
+    this.inFlight.set(sessionId, { ticket, turn, reservedSpendUsd })
     turn.consecutiveCount++
-    return { ticket: { ...ticket } }
+    return { ...ticket }
   }
 
   completeProbe(ticket: ProbeTicket, result: ProbeResult, nowMs: number): void {

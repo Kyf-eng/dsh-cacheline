@@ -11,6 +11,9 @@
       "types": "./lib/host/index.d.ts",
       "default": "./lib/host/index.js"
     },
+    "./client": {
+      "default": "./lib/client.js"
+    },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -18,7 +21,8 @@
     "cordis.patch.yml",
     "lib",
     "README.md",
-    "README.zh-CN.md"
+    "README.zh-CN.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22.0.0",
@@ -29,12 +33,27 @@
     "bundle": {
       "patch": "./cordis.patch.yml",
       "listedByDefault": true
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-connection"
+      ]
     }
   },
   "scripts": {
     "build:host": "tsc -p tsconfig.json",
-    "build": "pnpm run build:host",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/check-client-bundle.mjs",
+    "build": "pnpm run build:host && pnpm run build:client && pnpm run check:client",
+    "prepack": "pnpm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "vitest run",
     "clean": "rm -rf lib"
   },
@@ -45,12 +64,15 @@
     "@deepseek-ai/cordis": "~4.1.0",
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5"
   },
-  "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-llm": {
-      "optional": true
-    }
-  },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^18.3.32",
+    "@types/react-dom": "^18.3.7",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.0.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "typescript": "^5.8.2",
     "vitest": "^3.1.1"
   }

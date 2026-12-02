@@ -6,8 +6,10 @@ import {
   compilePrompt,
   detectToolSchemaDrift,
   interpolateSectionText,
+  isSectionApprovalSatisfied,
   planExplicitBreakpoints,
   resolveProviderProfile,
+  type DynamicSectionApproval,
   type PromptSection,
   type ToolSchema,
 } from '../src/index.js'
@@ -208,6 +210,37 @@ describe('linker: safe-by-default prompt compilation & model quality invariants'
     expect(res.sections.find(s => s.name === 'deployment:persona-prefix')?.zone).toBe('static-prefix')
     expect(res.sections.find(s => s.name === 'tool:bash')?.zone).toBe('static-prefix')
     expect(res.sections.find(s => s.name === 'tool:structured_output')?.zone).toBe('protected-suffix')
+  })
+
+  it('binds an override to its contributor, maximum risk and reviewed reasons, including after interpolation', () => {
+    const rule: DynamicSectionApproval = {
+      sectionName: 'custom:live', sourcePlugin: 'one', approvedRiskLevel: 'low', approvedRiskReasons: ['declarative-context'],
+    }
+    const compiled = (value: string, sourcePlugin = 'one', rules: DynamicSectionApproval[] = [rule]) => compilePrompt([
+      { name: rule.sectionName, sourcePlugin, text: 'status: {{value}}' },
+      { name: 'tool:bash', text: 'Tool guidance' },
+    ], [], {
+      mode: 'with-approved-overrides', variables: { value },
+      approvedDynamicSections: [rule.sectionName], approvedDynamicSectionRules: rules,
+    })
+    expect(compiled('ready').reordered).toBe(true)
+    for (const result of [compiled('You MUST stop'), compiled('should stop'), compiled('see above'),
+      compiled('ready', 'two'), compiled('ready', 'one', [])]) {
+      expect(result.sections[0]).toMatchObject({ name: rule.sectionName, zone: 'static-prefix' })
+      expect(result.reordered).toBe(false)
+    }
+    const high: DynamicSectionApproval = { ...rule, approvedRiskLevel: 'high', approvedRiskReasons: ['imperative-rule'] }
+    expect(compiled('must stop', 'one', [high]).reordered).toBe(true)
+    for (const text of ['must avoid errors', 'must see below']) {
+      const section = compiled(text, 'one', [high]).sections[0]!
+      expect(section.risk.level).toBe('high')
+      expect(isSectionApprovalSatisfied(section, high)).toBe(false)
+      expect(section.zone).toBe('static-prefix')
+    }
+    const low = compiled('ready').sections.find(section => section.name === rule.sectionName)!
+    expect(isSectionApprovalSatisfied({ ...low, sourcePlugin: undefined }, { ...rule, sourcePlugin: null })).toBe(true)
+    expect(isSectionApprovalSatisfied(low, { ...rule, sectionName: 'other' })).toBe(false)
+    expect(isSectionApprovalSatisfied({ ...low, risk: { ...low.risk, level: 'medium' } }, rule)).toBe(false)
   })
 
   it('preserves relative order of ordinary sections interleaved inside the protected tail', () => {

@@ -265,7 +265,9 @@ function applyOverride(profile: ProviderProfile, override: ProviderProfileOverri
   const hasNewPricing = override.pricing !== undefined
   const verified = pricing !== null && (override.verified ?? (hasNewPricing || profile.verified))
   let pricingSource = profile.pricingSource
-  if (hasNewPricing || (verified && !profile.verified)) pricingSource = 'user-override'
+  if (pricing === null) pricingSource = 'unknown'
+  else if (!verified) pricingSource = 'unverified'
+  else if (hasNewPricing || !profile.verified) pricingSource = 'user-override'
 
   return {
     ...profile,

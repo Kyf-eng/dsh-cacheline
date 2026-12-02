@@ -10,6 +10,8 @@ export {
   DEFAULT_PROTECTED_SUFFIX_ANCHORS,
   interpolateSectionText,
   assessSectionRisk,
+  isSectionApprovalSatisfied,
+  isSectionImmovable,
   canonicalizeJsonValue,
   canonicalizeTools,
   detectToolSchemaDrift,

@@ -23,6 +23,32 @@ async function* chunksOf(chunks: readonly DshStreamChunk[]): AsyncIterable<DshSt
 }
 
 describe('/cacheline command', () => {
+  it('binds approval to the contributor and exact risk in the invoking session', async () => {
+    const agents = [makeAgent('first'), makeAgent('current')]
+    const runtime = new CachelineHostRuntime({
+      llm: { stream: () => chunksOf([]) }, isAgentLoopRequest: () => true,
+      agents: { list: () => agents, get: id => agents.find(agent => agent.session.id === id) },
+      sessions: { list: () => agents.map(agent => agent.session), get: id => agents.find(agent => agent.session.id === id)?.session },
+    })
+    await runtime.init()
+    const sectionName = 'plugin:status'
+    for (const [index, agent] of agents.entries()) {
+      const presentation = {
+        sections: [{ name: sectionName, sourcePlugin: agent.session.id, text: index === 0 ? 'You must stop.' : 'branch: main' }],
+        variables: {}, contexts: [],
+      }
+      await runtime.handleSystemPromptAssemble(presentation, { agent }, async () => presentation)
+    }
+    const response = await createCachelineCommand(runtime).handler({
+      agent: agents[1]!, rawInput: 'approve ' + sectionName, commandId: 'approve', signal: new AbortController().signal,
+    })
+    expect(response.kind).toBe('success')
+    expect(runtime.getSnapshot().policy.approvedSectionRules).toEqual([{
+      sectionName, sourcePlugin: 'current', approvedRiskLevel: 'low', approvedRiskReasons: ['declarative-context'],
+    }])
+    await runtime.dispose()
+  })
+
   it('supports status, lock, unlock, mode, approve, undo, xray, board, help, and error handling', async () => {
     const agent = makeAgent('s1')
     const runtime = new CachelineHostRuntime({

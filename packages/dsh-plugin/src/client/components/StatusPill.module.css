@@ -1,0 +1,217 @@
+/* Mirrors DSH's composer StatsPills rhythm: 20px line, 1px/8px padding, small radius, tertiary at rest. */
+
+.anchor {
+  display: inline-flex;
+  min-width: 0;
+  font-family: var(--dsw-font-family);
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+}
+
+.group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pill,
+.lock {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+}
+
+.pill {
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lock {
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+
+.lock svg {
+  width: 14px;
+  height: 14px;
+}
+
+@media (hover: hover) {
+  .pill:hover,
+  .lock:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
+.pill:active,
+.lock:active {
+  background: var(--dsw-alias-interactive-bg-active);
+}
+
+.pill:focus-visible,
+.lock:focus-visible {
+outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline-offset: 1px;
+}
+
+.lock[aria-pressed='true'] {
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.lock:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ttl {
+  white-space: nowrap;
+}
+
+.sep {
+  color: var(--dsw-alias-border-l3);
+}
+
+.anchor[data-density='minimal'] .pill {
+  padding: 1px 4px;
+}
+
+/* TTL ring */
+
+.ring {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.ringTrack,
+.ringValue {
+  fill: none;
+  stroke-width: 2;
+}
+
+.ringTrack {
+  stroke: var(--dsw-alias-border-l2);
+}
+
+.ringValue {
+  stroke: var(--dsw-alias-state-success-primary);
+  stroke-linecap: round;
+  transition: stroke-dashoffset 1s linear, stroke 0.2s ease;
+}
+
+.group[data-state='expiring'] .ringValue {
+  stroke: var(--dsw-alias-state-warn-primary);
+}
+
+/* Expiring is also told apart by shape (dashed track) and text, never by color alone. */
+.group[data-state='expiring'] .ringTrack {
+  stroke-dasharray: 1.5 1.5;
+}
+
+.group[data-state='expiring'] .ttl {
+  color: var(--dsw-alias-state-warn-label);
+  font-weight: 500;
+}
+
+.group[data-state='expired'] .ringTrack,
+.group[data-state='error'] .ringTrack {
+  stroke: var(--dsw-alias-state-error-primary);
+}
+
+.group[data-state='opaque'] .ringTrack {
+  stroke: var(--dsw-alias-chart-system, var(--dsw-alias-label-secondary));
+  stroke-dasharray: 2 2.2;
+}
+
+.group[data-state='opaque'] .ringValue,
+.group[data-state='unknown'] .ringValue,
+.group[data-state='empty'] .ringValue {
+  stroke: transparent;
+}
+
+.group[data-state='unknown'] .ringTrack {
+  stroke-dasharray: 1 2.4;
+}
+
+.group[data-state='generating'] .ringValue {
+  stroke: var(--dsw-alias-state-done-primary);
+}
+
+.group[data-state='generating'] .ring {
+  animation: spin 1.2s linear infinite;
+}
+
+.group[data-state='expired'] .label {
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.group[data-state='error'] .label {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+/* Last known values stay readable while reconnecting, visibly de-emphasized. */
+.group[data-stale='true'] .pill {
+  opacity: 0.6;
+}
+
+.group[data-stale='true'] .label {
+  text-decoration: underline dotted var(--dsw-alias-border-l3);
+  text-underline-offset: 3px;
+}
+
+/* Tooltip body (portaled) */
+
+.tip {
+  display: grid;
+  gap: 2px;
+  max-width: 280px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tipStrong {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+
+.tipMuted {
+  color: var(--dsw-alias-label-secondary);
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ringValue {
+    transition: none;
+  }
+
+  .group[data-state='generating'] .ring {
+    animation: none;
+  }
+}
