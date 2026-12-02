@@ -6,6 +6,7 @@ import {
   type CachelineStateSnapshot,
   type DshAgent,
   type DshConnectionFetchRoute,
+  type DshLlmRuntime,
   type DshStreamChunk,
 } from '../src/host/index.js'
 
@@ -24,13 +25,14 @@ async function* chunksOf(chunks: readonly DshStreamChunk[]): AsyncIterable<DshSt
   for (const chunk of chunks) yield chunk
 }
 
-async function setup() {
+async function setup(stream: DshLlmRuntime['stream'] = () => chunksOf([{ type: 'finish', reason: { kind: 'stop' } }])) {
   const agent = makeAgent('s1')
   const runtime = new CachelineHostRuntime({
-    llm: { stream: () => chunksOf([{ type: 'finish', reason: { kind: 'stop' } }]) },
+    llm: { stream },
     agents: { list: () => [agent], get: () => agent },
     sessions: { list: () => [agent.session], get: () => agent.session },
     now: () => 1_000_000,
+    isAgentLoopRequest: () => true,
   })
   await runtime.init()
 
@@ -50,7 +52,7 @@ async function setup() {
   const post = (path: string, payload: unknown) => routes.get(path)!.fetch(new Request('http://localhost' + path, {
     method: 'POST', body: JSON.stringify(payload),
   }))
-  return { runtime, bridge, routes, post }
+  return { runtime, agent, bridge, routes, post }
 }
 
 describe('Cacheline HTTP & SSE bridge', () => {
@@ -116,7 +118,7 @@ describe('Cacheline HTTP & SSE bridge', () => {
     }))
     await routes.get(CACHELINE_ROUTES.ACTION)!.fetch(new Request('http://localhost/api/cacheline/action', {
       method: 'POST',
-      body: JSON.stringify({ type: 'set-overtime-lock', sessionId: 's1', enabled: true }),
+      body: JSON.stringify({ type: 'set-overtime-lock', sessionId: 's1', enabled: true, durationMs: 900_000 }),
     }))
 
     // Drain available chunks — latest delivered snapshot must carry both final mutations
@@ -133,9 +135,51 @@ describe('Cacheline HTTP & SSE bridge', () => {
     const combined = delivered.join('')
     expect(combined).toContain('"mode":"with-approved-overrides"')
     expect(combined).toContain('"enabled":true')
+    expect(combined).toContain('"expiresAtMs":1900000')
     expect(routes.size).toBe(0)
 
     await runtime.dispose()
+  })
+
+  it('never includes adapter request text in serialized SSE, GET state, or the action response', async () => {
+    const canary = 'SECRET_PROMPT_CANARY_98765'
+    const { runtime, bridge, routes, post } = await setup(({ system }) => {
+      throw new Error(`Upstream error reading request: ${system}`)
+    })
+    try {
+      const turn = runtime.wrapLlmStream({
+        provider: 'anthropic', model: 'claude-sonnet-4-5', sessionId: 's1', messages: [], system: canary,
+      }, () => chunksOf([
+        { type: 'usage', usage: { inputTokens: 0, outputTokens: 1, cacheWriteTokens: 100_000, cacheReadTokens: 0 } },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ]))
+      for await (const _chunk of turn) { /* capture the request and usage for the probe */ }
+
+      const events = await routes.get(CACHELINE_ROUTES.EVENTS)!.fetch(new Request('http://localhost' + CACHELINE_ROUTES.EVENTS))
+      const reader = events.body!.getReader()
+      const decoder = new TextDecoder()
+      const nextFrame = async () => decoder.decode((await reader.read()).value)
+      const frames = [await nextFrame()]
+      const response = await post(CACHELINE_ROUTES.ACTION, { type: 'trigger-keepalive', sessionId: 's1' })
+      const action = await response.json()
+      expect(action).toMatchObject({
+        ok: false, error: 'Keepalive probe failed',
+        state: { sessions: [{ lastProbeError: 'Keepalive probe failed', recentProbes: [{ error: 'Keepalive probe failed' }] }] },
+      })
+      expect(JSON.stringify(action)).not.toContain(canary)
+
+      frames.push(await nextFrame())
+      if (!frames.at(-1)?.includes('"lastProbeError":"Keepalive probe failed"')) frames.push(await nextFrame())
+      const wire = frames.join('')
+      expect(wire).toContain('"lastProbeError":"Keepalive probe failed"')
+      expect(wire).toContain('"error":"Keepalive probe failed"')
+      expect(wire).not.toContain(canary)
+      const snapshot = await routes.get(CACHELINE_ROUTES.STATE)!.fetch(new Request('http://localhost' + CACHELINE_ROUTES.STATE))
+      expect(await snapshot.text()).not.toContain(canary)
+    } finally {
+      await bridge.dispose()
+      await runtime.dispose()
+    }
   })
 
   it('returns lightweight acks and emits SSE only when effective focus changes', async () => {
@@ -167,7 +211,7 @@ describe('Cacheline HTTP & SSE bridge', () => {
   })
 
   it('validates review metadata, Undo, contributor-scoped revocation, owner sequences and settings revisions at ingress', async () => {
-    const { runtime, bridge, post } = await setup()
+    const { runtime, agent, bridge, post } = await setup()
     const focus = { sessionId: 's1', focused: true, visible: true }
     for (const fields of [{ ownerId: '  ' }, { ownerId: 2 }, { generation: -1 }, { generation: 1.1 }, { generation: 2 ** 53 }]) {
       expect((await post(CACHELINE_ROUTES.FOCUS, { ...focus, ...fields })).status).toBe(400)
@@ -181,15 +225,22 @@ describe('Cacheline HTTP & SSE bridge', () => {
       { ...approve, switchModeTo: 'observe-only' }, { ...approve, sourcePlugin: {} },
       { type: 'undo-approval', undoToken: '' }, { type: 'revoke-dynamic-section', sectionName: 'live', sourcePlugin: 0 },
       { ...config, expectedPolicyRevision: '1' }, { ...overrides, expectedPolicyRevision: -1 },
+      ...[null, -1, '900000'].map(durationMs => ({ type: 'set-overtime-lock', sessionId: 's1', enabled: true, durationMs })),
     ]) {
       expect(await (await post(CACHELINE_ROUTES.ACTION, payload)).json()).toEqual({ ok: false, error: 'Invalid Cacheline action' })
     }
     const action = async (payload: unknown) => (await post(CACHELINE_ROUTES.ACTION, payload)).json()
+    const assemble = async (sections: { name: string; sourcePlugin: string; text: string }[]) => {
+      const prompt = { sections, contexts: [], variables: {} }
+      await runtime.handleSystemPromptAssemble(prompt, { agent }, async () => prompt)
+    }
+    await assemble([{ name: 'live', sourcePlugin: 'one', text: 'You should stop.' }])
     const a = await action({ ...approve, reviewedRiskLevel: 'medium', reviewedRiskReasons: ['directive-language'], switchModeTo: 'with-approved-overrides' })
     expect(a.ok).toBe(true)
     expect((await action({ type: 'undo-approval', undoToken: a.undoToken })).state.policy.mode).toBe('safe-context-only')
-    await action(approve)
-    await action({ ...approve, sourcePlugin: 'two' })
+    await assemble(['one', 'two'].map(sourcePlugin => ({ name: 'live', sourcePlugin, text: 'branch: main' })))
+    expect((await action(approve)).ok).toBe(true)
+    expect((await action({ ...approve, sourcePlugin: 'two' })).ok).toBe(true)
     const revoked = await action({ type: 'revoke-dynamic-section', sectionName: 'live', sourcePlugin: 'one' })
     expect(revoked.state.policy.approvedSectionRules.map((rule: { sourcePlugin: string }) => rule.sourcePlugin)).toEqual(['two'])
     const expectedPolicyRevision = revoked.state.policyRevision

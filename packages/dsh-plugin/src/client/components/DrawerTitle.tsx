@@ -1,3 +1,7 @@
+/** @jsxRuntime classic */
+/** @jsx h */
+/** @jsxFrag Fragment */
+import { Fragment, h } from './jsx.js'
 import type { StateDotProps } from '@deepseek-ai/dsh-client-ui-primitives'
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { DrawerTitleProps } from '../inject.js'
@@ -22,11 +26,11 @@ export function DrawerTitle({ useCacheline, useUi, actions, sessionId, t }: Draw
   const rate = session?.ledger.observedHitRate ?? null
   return (
     <span className={css.title}>
-      <span role="img" aria-label={t(`drawer.link.${status}`)} data-link={status}>
+      <span role="img" aria-label={t(`dr.link.${status}`)} data-link={status}>
         <StateDot state={LINK_DOT[status]} size={8} />
       </span>
-      <span className={css.titleText}>{t('drawer.title')}</span>
-      <span className={css.titleMeta}>
+      <span className={css.tt}>{t('dr.title')}</span>
+      <span className={`${css.tt} ${css.tm}`}>
         {rate === null ? t('pill.unreported') : t('pill.hitRate', { rate: formatPercent(rate) })}
       </span>
     </span>

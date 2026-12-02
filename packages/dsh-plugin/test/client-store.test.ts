@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { bindSessionActions } from '../src/client/inject.js'
+import { actionKeyOf, sectionActionKey } from '../src/client/optimistic.js'
 import { createCachelineStore, type CachelineStore } from '../src/client/store.js'
+import { createCachelineUiStore, DEFAULT_CACHELINE_UI_STATE } from '../src/client/ui-store.js'
 import { TransportError } from '../src/client/transport.js'
 import { CACHELINE_CLIENT_URLS } from '../src/shared/routes.js'
 import {
   BASE_MS,
   FakeDocument,
   FakeTransport,
+  flushMicrotasks,
   makePolicy,
   makeRule,
+  makeSection,
   makeSession,
   makeSnapshot,
   policyWithRules,
@@ -364,10 +369,10 @@ describe('client store', () => {
     const state = store.getSnapshot()
     expect(state.view?.policy.approvedDynamicSections).toEqual([])
     expect(state.view?.policy.approvedSectionRules).toEqual([])
-    expect(state.actionErrors['dynamic-section:env:']?.message).toBe('Unknown section')
+    expect(state.actionErrors['dynamic-section:["env",null]']?.message).toBe('Unknown section')
 
     await vi.advanceTimersByTimeAsync(600_000)
-    expect(store.getSnapshot().actionErrors['dynamic-section:env:']?.message).toBe('Unknown section')
+    expect(store.getSnapshot().actionErrors['dynamic-section:["env",null]']?.message).toBe('Unknown section')
     expect(vi.getTimerCount()).toBe(0)
     // No automatic retry.
     expect(transport.posts).toHaveLength(1)
@@ -485,5 +490,316 @@ describe('client store', () => {
     expect(vi.getTimerCount()).toBe(0)
     await expect(store.dispatch({ type: 'set-mode', mode: 'observe-only' })).resolves.toMatchObject({ superseded: true })
     expect(transport.posts).toHaveLength(1)
+  })
+})
+
+describe('ui store', () => {
+  it('starts from the v2 defaults', () => {
+    const ui = createCachelineUiStore()
+    expect(ui.getSnapshot()).toEqual(DEFAULT_CACHELINE_UI_STATE)
+    expect(ui.getSnapshot()).toMatchObject({
+      tab: 'xray',
+      healthSort: 'score',
+      healthSortDesc: false,
+      settingsOwner: null,
+      lastActiveMode: 'safe-context-only',
+      lockMemo: {},
+      lastLockPreset: '30m',
+    })
+  })
+
+  it('toggles the sort direction on the same field and starts a new field worst-first', () => {
+    const ui = createCachelineUiStore()
+    const sort = () => [ui.getSnapshot().healthSort, ui.getSnapshot().healthSortDesc]
+    ui.setHealthSort('score')
+    expect(sort()).toEqual(['score', true])
+    ui.setHealthSort('score')
+    expect(sort()).toEqual(['score', false])
+    ui.setHealthSort('wastedTokens')
+    expect(sort()).toEqual(['wastedTokens', true])
+    ui.setHealthSort('wastedTokens')
+    expect(sort()).toEqual(['wastedTokens', false])
+    ui.setHealthSort('invalidations')
+    expect(sort()).toEqual(['invalidations', true])
+    ui.setHealthSort('score')
+    expect(sort()).toEqual(['score', false])
+  })
+
+  it('lets only the owning pane close the settings dialog', () => {
+    const ui = createCachelineUiStore()
+    const listener = vi.fn()
+    ui.subscribe(listener)
+    ui.openSettings('pane-a')
+    expect(ui.getSnapshot().settingsOwner).toBe('pane-a')
+    ui.closeSettings('pane-b')
+    expect(ui.getSnapshot().settingsOwner).toBe('pane-a')
+    expect(listener).toHaveBeenCalledTimes(1)
+    ui.closeSettings('pane-a')
+    expect(ui.getSnapshot().settingsOwner).toBeNull()
+    expect(listener).toHaveBeenCalledTimes(2)
+  })
+
+  it('remembers, replaces and forgets lock memos, tracking the last preset', () => {
+    const ui = createCachelineUiStore()
+    const listener = vi.fn()
+    ui.subscribe(listener)
+    ui.rememberLock('s1', { preset: '1h', expiresAtMs: BASE_MS + 3_600_000 })
+    ui.rememberLock('s2', { preset: 'inf', expiresAtMs: null })
+    expect(ui.getSnapshot().lockMemo).toEqual({ s1: { preset: '1h', expiresAtMs: BASE_MS + 3_600_000 }, s2: { preset: 'inf', expiresAtMs: null } })
+    expect(ui.getSnapshot().lastLockPreset).toBe('inf')
+    ui.rememberLock('s1', null)
+    expect(ui.getSnapshot().lockMemo).toEqual({ s2: { preset: 'inf', expiresAtMs: null } })
+    // Forgetting a session without a memo is a no-op, and keeps the last preset.
+    const calls = listener.mock.calls.length
+    ui.rememberLock('s9', null)
+    expect(listener).toHaveBeenCalledTimes(calls)
+    expect(ui.getSnapshot().lastLockPreset).toBe('inf')
+  })
+
+  it('records the last active mode and keeps per-host, per-generation selection', () => {
+    const ui = createCachelineUiStore()
+    ui.setLastActiveMode('with-approved-overrides')
+    expect(ui.getSnapshot().lastActiveMode).toBe('with-approved-overrides')
+    ui.setPinned('s1', 'host-a', 2, 3)
+    ui.setHovered('s1', 'host-a', 2, 1)
+    expect(ui.getSnapshot().selectionBySession.s1).toEqual({ hostInstanceId: 'host-a', generation: 2, pinnedIndex: 3, hoveredIndex: 1 })
+    // A new generation drops the stale pin before applying the hover.
+    ui.setHovered('s1', 'host-a', 3, 0)
+    expect(ui.getSnapshot().selectionBySession.s1).toEqual({ hostInstanceId: 'host-a', generation: 3, pinnedIndex: null, hoveredIndex: 0 })
+    // So does a restarted host, even at the same session id and generation.
+    ui.setPinned('s1', 'host-a', 3, 4)
+    ui.setHovered('s1', 'host-b', 3, 2)
+    expect(ui.getSnapshot().selectionBySession.s1).toEqual({ hostInstanceId: 'host-b', generation: 3, pinnedIndex: null, hoveredIndex: 2 })
+  })
+
+  it('stops notifying after dispose', () => {
+    const ui = createCachelineUiStore()
+    const listener = vi.fn()
+    ui.subscribe(listener)
+    ui.dispose()
+    ui.setTab('health')
+    ui.rememberLock('s1', { preset: '15m', expiresAtMs: 1 })
+    expect(listener).not.toHaveBeenCalled()
+    expect(ui.getSnapshot().tab).toBe('xray')
+    const late = vi.fn()
+    ui.subscribe(late)()
+    expect(late).not.toHaveBeenCalled()
+  })
+})
+
+describe('inject session actions', () => {
+  let transport: FakeTransport
+  let store: CachelineStore
+
+  const setup = (snapshot = makeSnapshot()) => {
+    transport = new FakeTransport()
+    store = createCachelineStore({
+      transport,
+      doc: new FakeDocument(),
+      win: new EventTarget() as unknown as Window,
+      monoNow: () => Date.now(),
+      random: () => 0.5,
+    })
+    transport.source.emit('snapshot', snapshot)
+    const ui = createCachelineUiStore()
+    return { ui, actions: bindSessionActions(store, ui, 's1', vi.fn()) }
+  }
+  const bodies = (type: string) => transport.postsOfType(type).map((call) => call.body)
+  /** Settles the `index`-th POST of `type` with the store's current server snapshot, patched. */
+  const settle = async (type: string, ok = true, patch: Partial<ReturnType<typeof makeSnapshot>> = {}, index = -1) => {
+    const call = transport.postsOfType(type).at(index)!
+    const current = store.getSnapshot().server!
+    call.deferred.resolve(ok
+      ? { ok: true, state: { ...current, ...patch, revision: current.revision + 1 } }
+      : { ok: false, error: 'rejected', state: current })
+    await flushMicrotasks()
+  }
+  const withLock = (lock: { enabled: true; expiresAtMs?: number } | null, sessionId = 's1') => ({
+    sessions: store.getSnapshot().server!.sessions.map((session) => (session.sessionId === sessionId ? { ...session, overtimeLock: lock } : session)),
+  })
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_MS)
+  })
+
+  afterEach(() => {
+    store?.dispose()
+    vi.useRealTimers()
+  })
+
+  it('turns compile off by remembering the host’s active mode once acknowledged, and back on by restoring it', async () => {
+    const { ui, actions } = setup(makeSnapshot({ policy: makePolicy({ mode: 'with-approved-overrides' }) }))
+    void actions.setCompileEnabled(false)
+    expect(bodies('set-mode')).toEqual([{ type: 'set-mode', mode: 'observe-only' }])
+    // Not remembered before the host acknowledges, yet "on" already returns to the host's active mode.
+    expect(ui.getSnapshot().lastActiveMode).toBe('safe-context-only')
+    void actions.setCompileEnabled(true)
+    expect(bodies('set-mode')).toEqual([
+      { type: 'set-mode', mode: 'observe-only' },
+      { type: 'set-mode', mode: 'with-approved-overrides' },
+    ])
+
+    void actions.setCompileEnabled(false)
+    await settle('set-mode', true, { policy: makePolicy({ mode: 'observe-only' }) })
+    expect(ui.getSnapshot().lastActiveMode).toBe('with-approved-overrides')
+    void actions.setCompileEnabled(true)
+    expect(bodies('set-mode').at(-1)).toEqual({ type: 'set-mode', mode: 'with-approved-overrides' })
+  })
+
+  it('posts nothing when compile is already on, and remembers acknowledged active modes only', async () => {
+    const { ui, actions } = setup()
+    await expect(actions.setCompileEnabled(true)).resolves.toEqual({ ok: true })
+    expect(transport.posts).toHaveLength(0)
+    void actions.setMode('observe-only')
+    await settle('set-mode', true, { policy: makePolicy({ mode: 'observe-only' }) })
+    expect(ui.getSnapshot().lastActiveMode).toBe('safe-context-only')
+    void actions.setMode('with-approved-overrides')
+    expect(ui.getSnapshot().lastActiveMode).toBe('safe-context-only')
+    await settle('set-mode', true, { policy: makePolicy({ mode: 'with-approved-overrides' }) })
+    expect(ui.getSnapshot().lastActiveMode).toBe('with-approved-overrides')
+    expect(bodies('set-mode').map((body) => (body as { mode: string }).mode)).toEqual(['observe-only', 'with-approved-overrides'])
+  })
+
+  it('never remembers a rejected mode: the compile switch returns to the last acknowledged one', async () => {
+    const { ui, actions } = setup(makeSnapshot({ policy: makePolicy({ mode: 'observe-only' }) }))
+    const rejected = actions.setMode('with-approved-overrides')
+    await settle('set-mode', false)
+    await expect(rejected).resolves.toMatchObject({ ok: false })
+    expect(ui.getSnapshot().lastActiveMode).toBe('safe-context-only')
+    void actions.setCompileEnabled(true)
+    expect(bodies('set-mode').at(-1)).toEqual({ type: 'set-mode', mode: 'safe-context-only' })
+  })
+
+  it('sends a preset lock as a duration and remembers the host’s deadline; the open-ended preset sends none', async () => {
+    const { ui, actions } = setup()
+    // The client clock is an hour ahead of the host: a duration still buys exactly 30 minutes.
+    vi.setSystemTime(BASE_MS + 3_600_000)
+    void actions.setLockPreset('30m')
+    expect(bodies('set-overtime-lock')).toEqual([{ type: 'set-overtime-lock', sessionId: 's1', enabled: true, durationMs: 1_800_000 }])
+    // Nothing is remembered before the host acknowledges.
+    expect(ui.getSnapshot().lockMemo.s1).toBeUndefined()
+    expect(ui.getSnapshot().lastLockPreset).toBe('30m')
+    const hostDeadline = BASE_MS + 1_800_000
+    await settle('set-overtime-lock', true, withLock({ enabled: true, expiresAtMs: hostDeadline }))
+    expect(ui.getSnapshot().lockMemo.s1).toEqual({ preset: '30m', expiresAtMs: hostDeadline })
+
+    void actions.setLockPreset('inf')
+    expect(bodies('set-overtime-lock').at(-1)).toEqual({ type: 'set-overtime-lock', sessionId: 's1', enabled: true })
+    await settle('set-overtime-lock', true, withLock({ enabled: true }))
+    expect(ui.getSnapshot().lockMemo.s1).toEqual({ preset: 'inf', expiresAtMs: null })
+    expect(ui.getSnapshot().lastLockPreset).toBe('inf')
+  })
+
+  it('shows an optimistic finite lock from the duration until the host answers', () => {
+    const { actions } = setup()
+    void actions.setLockPreset('15m')
+    const lock = store.getSnapshot().view!.sessions[0]!.overtimeLock
+    expect(lock).toEqual({ enabled: true, expiresAtMs: store.clock.rawNow() + 900_000 })
+  })
+
+  it('keeps the memo and last preset when a lock change is rejected', async () => {
+    const { ui, actions } = setup()
+    void actions.setLockPreset('30m')
+    await settle('set-overtime-lock', true, withLock({ enabled: true, expiresAtMs: BASE_MS + 1_800_000 }))
+    const memo = ui.getSnapshot().lockMemo.s1
+    void actions.setLockPreset('inf')
+    await settle('set-overtime-lock', false)
+    expect(ui.getSnapshot().lockMemo.s1).toBe(memo)
+    expect(ui.getSnapshot().lastLockPreset).toBe('30m')
+  })
+
+  it('forgets the memo when the lock is turned off or set to a non-preset duration', async () => {
+    const { ui, actions } = setup()
+    void actions.setLockPreset('15m')
+    await settle('set-overtime-lock', true, withLock({ enabled: true, expiresAtMs: BASE_MS + 900_000 }))
+    void actions.setOvertimeLock(false)
+    expect(bodies('set-overtime-lock').at(-1)).toEqual({ type: 'set-overtime-lock', sessionId: 's1', enabled: false })
+    await settle('set-overtime-lock', true, withLock(null))
+    expect(ui.getSnapshot().lockMemo.s1).toBeUndefined()
+    void actions.setLockPreset('1h')
+    await settle('set-overtime-lock', true, withLock({ enabled: true, expiresAtMs: BASE_MS + 3_600_000 }))
+    void actions.setOvertimeLock(true, 123_000.4)
+    expect(bodies('set-overtime-lock').at(-1)).toEqual({ type: 'set-overtime-lock', sessionId: 's1', enabled: true, durationMs: 123_000 })
+    await settle('set-overtime-lock', true, withLock({ enabled: true, expiresAtMs: BASE_MS + 123_000 }))
+    expect(ui.getSnapshot().lockMemo.s1).toBeUndefined()
+    expect(ui.getSnapshot().lastLockPreset).toBe('1h')
+  })
+
+  it('keys approve / revoke by an encoded (section, plugin) tuple, so look-alike pairs never collide', () => {
+    expect(actionKeyOf({ type: 'approve-dynamic-section', sectionName: 'a:b', sourcePlugin: 'c' }))
+      .not.toBe(actionKeyOf({ type: 'approve-dynamic-section', sectionName: 'a', sourcePlugin: 'b:c' }))
+    expect(actionKeyOf({ type: 'revoke-dynamic-section', sectionName: 'a', sourcePlugin: null }))
+      .toBe(actionKeyOf({ type: 'approve-dynamic-section', sectionName: 'a' }))
+    expect(sectionActionKey('a', undefined)).toBe('dynamic-section:["a",null]')
+  })
+
+  it('clears the undo token on revoke only once the host acknowledges it', async () => {
+    const rule = makeRule('env')
+    const { ui, actions } = setup(makeSnapshot({ policy: policyWithRules([rule]) }))
+    ui.setLastApproval({ sessionId: 's1', hostInstanceId: 'host-a', sectionName: 'env', sourcePlugin: null, undoToken: 't', appliedInMode: 'safe-context-only' })
+    void actions.revokeRule(rule)
+    expect(ui.getSnapshot().lastApproval?.undoToken).toBe('t')
+    await settle('revoke-dynamic-section', false)
+    expect(ui.getSnapshot().lastApproval?.undoToken).toBe('t')
+    void actions.revokeRule(rule)
+    await settle('revoke-dynamic-section', true, { policy: policyWithRules([]) })
+    expect(ui.getSnapshot().lastApproval).toBeNull()
+  })
+
+  it('approves atomically with the reviewed risk and the mode switch, then keeps the undo token', async () => {
+    const section = makeSection('env', 'static-prefix', 'medium', ['directive-language', 'positional-reference'], 0, 'git')
+    const { ui, actions } = setup(makeSnapshot({ sessions: [makeSession({ latestSections: [section] })] }))
+    const result = actions.approveSection(section, { switchMode: true })
+    const [call] = transport.postsOfType('approve-dynamic-section')
+    expect(call!.body).toEqual({
+      type: 'approve-dynamic-section',
+      sectionName: 'env',
+      sessionId: 's1',
+      sourcePlugin: 'git',
+      reviewedRiskLevel: 'medium',
+      reviewedRiskReasons: ['directive-language', 'positional-reference'],
+      switchModeTo: 'with-approved-overrides',
+    })
+    const approved = makeSnapshot({
+      revision: 2,
+      policy: policyWithRules([makeRule('env', 'medium', ['directive-language', 'positional-reference'], 'git')], { mode: 'with-approved-overrides' }),
+    })
+    call!.deferred.resolve({ ok: true, undoToken: 'tok-9', state: approved })
+    await flushMicrotasks()
+    await expect(result).resolves.toMatchObject({ ok: true, undoToken: 'tok-9' })
+    expect(ui.getSnapshot().lastApproval).toEqual({
+      sessionId: 's1',
+      hostInstanceId: 'host-a',
+      sectionName: 'env',
+      sourcePlugin: 'git',
+      undoToken: 'tok-9',
+      appliedInMode: 'with-approved-overrides',
+      approvedRiskLevel: 'medium',
+      approvedRiskReasons: ['directive-language', 'positional-reference'],
+    })
+    expect(ui.getSnapshot().lastActiveMode).toBe('with-approved-overrides')
+    void actions.undoApproval()
+    expect(bodies('undo-approval')).toEqual([{ type: 'undo-approval', undoToken: 'tok-9' }])
+  })
+
+  it('maps ledger reset targets and shares one UI store across sessions', async () => {
+    const { ui, actions } = setup()
+    void actions.resetLedger({ scope: 'all', sessionId: null })
+    void actions.resetLedger({ scope: 'session', sessionId: 's1' })
+    expect(bodies('reset-ledger')).toEqual([{ type: 'reset-ledger' }, { type: 'reset-ledger', sessionId: 's1' }])
+
+    const other = actions.forSession('s2')
+    expect(actions.forSession('s2')).toBe(other)
+    expect(other.forSession('s1')).toBe(actions)
+    void other.setLockPreset('1h')
+    expect(bodies('set-overtime-lock').at(-1)).toMatchObject({ sessionId: 's2', enabled: true, durationMs: 3_600_000 })
+    await settle('set-overtime-lock')
+    expect(ui.getSnapshot().lockMemo.s2?.preset).toBe('1h')
+    other.setTab('health')
+    other.openSettings('pane')
+    expect(ui.getSnapshot()).toMatchObject({ tab: 'health', settingsOwner: 'pane' })
+    actions.closeSettings('pane')
+    expect(ui.getSnapshot().settingsOwner).toBeNull()
   })
 })

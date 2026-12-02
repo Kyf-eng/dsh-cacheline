@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { PromptSection } from '@dsh-cacheline/core'
+import { computeTokenCostUsd, resolveProviderProfile, type PromptSection, type ProviderProfile, type TokenUsage } from '@dsh-cacheline/core'
 import {
   apply,
   CachelineHostRuntime,
@@ -9,12 +9,17 @@ import {
   type DshAgent,
   type DshAgentStatus,
   type DshCordisFiber,
+  type DshFinishReason,
   type DshGenerateOptions,
   type DshHostContext,
   type DshKvUnit,
   type DshPromptPresentation,
   type DshStreamChunk,
+  type ProbeSettledEvent,
+  type SessionProbeLogEntry,
 } from '../src/host/index.js'
+
+const PROMPT_CANARY = 'SECRET_PROMPT_CANARY_98765'
 
 function createMockAgent(sessionId: string, initialStatus: DshAgentStatus = 'idle'): DshAgent & { setStatus(s: DshAgentStatus): void } {
   let status: DshAgentStatus = initialStatus
@@ -112,6 +117,325 @@ function deferred() {
   return { promise, resolve }
 }
 
+describe('session presentation fields', () => {
+  it('reports the capture timestamp and sanitized usage of the latest turn', async () => {
+    let now = 1_000_000
+    const { runtime } = setup({ now: () => now })
+    const view = () => runtime.getSnapshot('s1').sessions[0]!
+    const capture = (usage?: TokenUsage) => runtime.wrapLlmStream({
+      provider: 'anthropic', model: 'claude-sonnet-4-5', sessionId: 's1', messages: [],
+    }, async function* (): AsyncIterable<DshStreamChunk> {
+      if (usage) yield { type: 'usage', usage }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })
+    await runtime.init()
+    try {
+      expect(view()).toMatchObject({ lastTurnAtMs: null, latestUsage: null, recentProbes: [] })
+
+      const expectedUsage = {
+        inputTokens: 5, outputTokens: 2, cacheReadTokens: 20, cacheWriteTokens: 0, totalTokens: 27, reasoningTokens: 1,
+      }
+      const rawUsage = { ...expectedUsage, prompt: 'private text', metadata: { route: 'adapter' }, extraTokens: 9 }
+      const first = capture(rawUsage)[Symbol.asyncIterator]()
+      expect(view()).toMatchObject({ lastTurnAtMs: 1_000_000, latestUsage: null })
+      now += 1_000
+      try {
+        expect(await first.next()).toMatchObject({ value: { type: 'usage' }, done: false })
+        expect(view().latestUsage).toBeNull()
+        await first.next()
+        expect((await first.next()).done).toBe(true)
+      } finally {
+        await first.return?.()
+      }
+      expect(view().lastTurnAtMs).toBe(1_000_000)
+      expect(view().latestUsage).toStrictEqual(expectedUsage)
+
+      const second = capture({ ...expectedUsage, cacheReadTokens: NaN, cacheWriteTokens: -1, totalTokens: Infinity })
+      expect(view()).toMatchObject({ lastTurnAtMs: 1_001_000, latestUsage: null })
+      await consume(second)
+      expect(view().latestUsage).toStrictEqual({ inputTokens: 5, outputTokens: 2, reasoningTokens: 1 })
+
+      for (const usage of [undefined, { ...expectedUsage, inputTokens: -1 }, { ...expectedUsage, outputTokens: NaN }]) {
+        now += 1_000
+        await consume(capture(usage))
+        expect(view()).toMatchObject({ lastTurnAtMs: now, latestUsage: null })
+      }
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('records auto and manual probe outcomes in settlement order and keeps the newest eight through ledger resets', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    let reason: DshFinishReason = { kind: 'stop' }
+    const { runtime, stream } = setup({
+      now: Date.now,
+      llm: {
+        stream: () => {
+          const finish = { type: 'finish', reason } as const
+          return chunksOf(reason.kind === 'aborted' ? [finish] : [
+            { type: 'usage', usage: { inputTokens: 0, outputTokens: 1, cacheReadTokens: 100_000, cacheWriteTokens: 0 } },
+            finish,
+          ])
+        },
+      },
+    })
+    const view = () => runtime.getSnapshot('s1').sessions[0]!
+    try {
+      await runtime.init()
+      await consume(stream('Stable prompt'))
+      expect((await runtime.handleAction({ type: 'set-overtime-lock', sessionId: 's1', enabled: true })).ok).toBe(true)
+      const dueAtMs = view().evaluation.dueAtMs!
+      await vi.advanceTimersByTimeAsync(dueAtMs - Date.now())
+      const autoEntry: SessionProbeLogEntry = {
+        atMs: dueAtMs, trigger: 'auto', status: 'success', cacheReadTokens: 100_000,
+        costUsd: view().ledger.keepaliveSpendUsd, error: null,
+      }
+      expect(view().recentProbes).toStrictEqual([autoEntry])
+      expect(view()).toMatchObject({ lastProbeAtMs: dueAtMs, lastProbeError: null })
+
+      const runManual = async (finishReason: DshFinishReason) => {
+        reason = finishReason
+        await vi.advanceTimersByTimeAsync(1)
+        // A fresh conversation turn gives each manual probe its own keepalive budget.
+        await consume(stream('Stable prompt'))
+        return runtime.handleAction({ type: 'trigger-keepalive', sessionId: 's1' })
+      }
+      for (let index = 0; index < 6; index++) expect((await runManual({ kind: 'stop' })).ok).toBe(true)
+      const failed = await runManual({ kind: 'error', failure: { message: `Upstream failed reading ${PROMPT_CANARY}` } })
+      expect(failed).toMatchObject({
+        ok: false, error: 'Keepalive probe failed',
+        state: { sessions: [{ lastProbeError: 'Keepalive probe failed' }] },
+      })
+      expect(JSON.stringify(failed)).not.toContain(PROMPT_CANARY)
+      expect(JSON.stringify(runtime.getSnapshot())).not.toContain(PROMPT_CANARY)
+      expect(view().recentProbes.at(-1)).toStrictEqual(autoEntry)
+      expect(await runManual({ kind: 'aborted', failure: { message: 'Cancelled' } })).toMatchObject({
+        ok: false, error: 'Keepalive probe aborted',
+      })
+
+      const recentProbes = view().recentProbes
+      expect(recentProbes).toStrictEqual([
+        { atMs: dueAtMs + 8, trigger: 'manual', status: 'aborted', cacheReadTokens: null, costUsd: null, error: 'Keepalive probe aborted' },
+        { ...autoEntry, atMs: dueAtMs + 7, trigger: 'manual', status: 'error', error: 'Keepalive probe failed' },
+        ...Array.from({ length: 6 }, (_, index) => ({ ...autoEntry, atMs: dueAtMs + 6 - index, trigger: 'manual' })),
+      ])
+      expect(view()).toMatchObject({ lastProbeAtMs: dueAtMs + 8, lastProbeError: 'Keepalive probe aborted', ledger: { probes: 9 } })
+      runtime.handleSessionEvent({ id: 's2' }, { type: 'turn/start' })
+      expect(runtime.getSnapshot('s2').sessions[0]?.recentProbes).toStrictEqual([])
+      for (const action of [{ type: 'reset-ledger', sessionId: 's1' }, { type: 'reset-ledger' }] as const) {
+        expect((await runtime.handleAction(action)).ok).toBe(true)
+        expect(view().ledger.probes).toBe(0)
+        expect(view().recentProbes).toStrictEqual(recentProbes)
+      }
+    } finally {
+      await runtime.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  const pricing = { inputRate: 2, outputRate: 10, cacheReadRate: 1, cacheWriteRate: 3 }
+  const profile = { ...resolveProviderProfile('anthropic', 'claude-sonnet-4-5'), verified: true, pricing }
+  const withoutWrites = { inputTokens: 8, outputTokens: 2, cacheReadTokens: 90 }
+  const complete = { ...withoutWrites, cacheWriteTokens: 2 }
+
+  it.each<[string, ProviderProfile, TokenUsage | undefined, number | null, number | null]>([
+    ['verified rates and complete usage', profile, complete, 0.000132, 90],
+    ['explicit zero usage', profile, { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }, 0, 0],
+    ['unverified rates', { ...profile, verified: false }, complete, null, 90],
+    ['missing pricing', { ...profile, pricing: null }, complete, null, 90],
+    ['unreported usage', profile, undefined, null, null],
+    ['missing separately billed writes', profile, withoutWrites, null, 90],
+    ['invalid separately billed writes', profile, { ...complete, cacheWriteTokens: NaN }, null, 90],
+    ['unreported cache reads', profile, { ...complete, cacheReadTokens: undefined }, null, null],
+    ['negative cache reads', profile, { ...complete, cacheReadTokens: -1 }, null, null],
+    ['invalid inputs', profile, { ...complete, inputTokens: NaN }, null, 90],
+    ['invalid outputs', profile, { ...complete, outputTokens: Infinity }, null, 90],
+    ['overflow in the calculated cost', profile, { ...complete, inputTokens: Number.MAX_VALUE }, null, 90],
+    ['OpenAI implicit cache writes', { ...resolveProviderProfile('openai', 'gpt-5'), verified: true, pricing }, withoutWrites, 0.000126, 90],
+    ['a zero write rate', { ...profile, pricing: { ...pricing, cacheWriteRate: 0 } }, withoutWrites, 0.000126, 90],
+  ])('reports cache reads and cost with %s', async (_label, probeProfile, usage, costUsd, cacheReadTokens) => {
+    const { runtime } = setup()
+    await runtime.init()
+    try {
+      // Exercise settlement directly, including profiles the scheduler will never admit.
+      runtime['recordProbe']({
+        sessionId: 's1', sessionIncarnation: runtime['sessions'].get('s1')!.incarnation,
+        profile: probeProfile, generation: 0, manual: true, status: 'success',
+        startedAtMs: 999_990, settledAtMs: 1_000_000, usage,
+      })
+      expect(runtime.getSnapshot().sessions[0]?.recentProbes).toStrictEqual([{
+        atMs: 1_000_000, trigger: 'manual', status: 'success', error: null, cacheReadTokens, costUsd,
+      }])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('keeps older-generation probe results for live sessions and drops the history on disposal', async () => {
+    const { agent, runtime, stream } = setup()
+    await runtime.init()
+    try {
+      await consume(stream('First turn'))
+      await consume(stream('Newer turn'))
+      const event: ProbeSettledEvent = {
+        sessionId: 's1', sessionIncarnation: runtime['sessions'].get('s1')!.incarnation,
+        profile, generation: 1, manual: true, status: 'error', error: 'Keepalive probe failed',
+        startedAtMs: 999_990, settledAtMs: 1_000_000,
+      }
+      runtime['recordProbe'](event)
+      expect(runtime.getSnapshot().sessions[0]).toMatchObject({
+        latestGeneration: 2, lastProbeAtMs: null, lastProbeError: null,
+        recentProbes: [{ atMs: event.settledAtMs, status: 'error', error: 'Keepalive probe failed' }],
+      })
+      runtime.handleSessionDisposed(agent.session)
+      runtime['recordProbe'](event)
+      expect(runtime.getSnapshot().sessions).toStrictEqual([])
+      await consume(stream('Recreated session'))
+      expect(runtime.getSnapshot().sessions[0]?.recentProbes).toStrictEqual([])
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('accounts for a late probe without publishing its history into a replacement session with the same generation', async () => {
+    const started = deferred()
+    const release = deferred()
+    const usage = { inputTokens: 0, outputTokens: 1, cacheReadTokens: 100_000, cacheWriteTokens: 0 }
+    const { runtime, agent, stream } = setup({
+      llm: {
+        async *stream() {
+          started.resolve()
+          await release.promise
+          yield { type: 'usage', usage }
+          yield { type: 'finish', reason: { kind: 'error', failure: { message: PROMPT_CANARY } } }
+        },
+      },
+    })
+    await runtime.init()
+    try {
+      await consume(stream('Original session'))
+      expect(runtime.getSnapshot('s1').sessions[0]?.latestGeneration).toBe(1)
+      const lateProbe = runtime.handleAction({ type: 'trigger-keepalive', sessionId: 's1' })
+      await started.promise
+      runtime.handleSessionDisposed(agent.session)
+      await consume(stream('Replacement session'))
+      expect(runtime.getSnapshot('s1').sessions[0]?.latestGeneration).toBe(1)
+      release.resolve()
+
+      const result = await lateProbe
+      expect(result).toMatchObject({ ok: false, error: 'Keepalive probe failed' })
+      expect(result.state.sessions[0]).toMatchObject({
+        recentProbes: [], lastProbeAtMs: null, lastProbeError: null,
+        ledger: { probes: 1 },
+      })
+      expect(result.state.globalLedger.keepaliveSpendUsd).toBeCloseTo(0.030015, 10)
+    } finally {
+      release.resolve()
+      await runtime.dispose()
+    }
+  })
+
+  it('uses the admitted probe rates for history, ledger, and the spend budget after an override changes', async () => {
+    const pricingA = { inputRate: 3, outputRate: 15, cacheReadRate: 0.3, cacheWriteRate: 3.75 }
+    const pricingB = { inputRate: 8, outputRate: 50, cacheReadRate: 2, cacheWriteRate: 12 }
+    const start = deferred()
+    const release = deferred()
+    const usage = { inputTokens: 0, outputTokens: 1, cacheReadTokens: 100_000, cacheWriteTokens: 0 }
+    const { runtime, stream } = setup({
+      config: { providerOverrides: [{ provider: 'anthropic', pricing: pricingA }] },
+      llm: {
+        async *stream() {
+          start.resolve()
+          await release.promise
+          yield { type: 'usage', usage }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      },
+    })
+    await runtime.init()
+    try {
+      await consume(stream('Keepalive prefix'))
+      const ping = { type: 'trigger-keepalive', sessionId: 's1' } as const
+      const firstProbe = runtime.handleAction(ping)
+      await start.promise
+      const changed = await runtime.handleAction({
+        type: 'set-provider-overrides', overrides: [{ provider: 'anthropic', pricing: pricingB }],
+      })
+      expect(changed).toMatchObject({ ok: true, state: { sessions: [{ profile: { pricing: pricingB } }] } })
+      release.resolve()
+
+      const first = await firstProbe
+      const costA = computeTokenCostUsd(usage, pricingA)!
+      const costB = computeTokenCostUsd(usage, pricingB)!
+      expect(first.ok).toBe(true)
+      expect(first.state.sessions[0]!.recentProbes[0]?.costUsd).toBeCloseTo(costA, 10)
+      expect(first.state.sessions[0]!.ledger.keepaliveSpendUsd).toBeCloseTo(costA, 10)
+      expect(first.state.globalLedger.keepaliveSpendUsd).toBeCloseTo(costA, 10)
+      const budget = first.state.sessions[0]!.manualProbe.economics!
+      expect(budget.nextProbeCostUsd).toBeCloseTo(costB, 10)
+      expect(budget.projectedSpendUsd).toBeCloseTo(costA + costB, 10)
+
+      const second = await runtime.handleAction(ping)
+      expect(second.ok).toBe(true)
+      expect(second.state.sessions[0]!.recentProbes.map(probe => probe.costUsd)).toEqual([costB, costA])
+      expect(second.state.sessions[0]!.ledger.keepaliveSpendUsd).toBeCloseTo(costA + costB, 10)
+      expect(second.state.globalLedger.keepaliveSpendUsd).toBeCloseTo(costA + costB, 10)
+    } finally {
+      release.resolve()
+      await runtime.dispose()
+    }
+  })
+
+  it('accounts for an in-flight turn with the admitted rates while later turns use a changed override', async () => {
+    const pricingA = { inputRate: 2, outputRate: 10, cacheReadRate: 1, cacheWriteRate: 3 }
+    const pricingB = { inputRate: 8, outputRate: 30, cacheReadRate: 2, cacheWriteRate: 12 }
+    const start = deferred()
+    const release = deferred()
+    const usage = { inputTokens: 0, outputTokens: 1, cacheReadTokens: 100_000, cacheWriteTokens: 50_000 }
+    const { runtime, stream } = setup({ config: { providerOverrides: [{ provider: 'anthropic', pricing: pricingA }] } })
+    const view = () => runtime.getSnapshot('s1').sessions[0]!
+    const capture = (system: string) => consume(runtime.wrapLlmStream({
+      provider: 'anthropic', model: 'claude-sonnet-4-5', sessionId: 's1', messages: [], system,
+    }, async function* () {
+      start.resolve()
+      await release.promise
+      yield { type: 'usage', usage }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }))
+    await runtime.init()
+    try {
+      await consume(stream('Original prompt with a long prefix'))
+      expect((await runtime.handleAction({ type: 'reset-ledger' })).ok).toBe(true)
+      const inFlight = capture('Changed prompt with a long prefix')
+      await start.promise
+      const admittedWasteUsd = view().latestBlame?.estimatedWastedUsd
+      expect(admittedWasteUsd).toBeGreaterThan(0)
+      const changed = await runtime.handleAction({
+        type: 'set-provider-overrides', overrides: [{ provider: 'anthropic', pricing: pricingB }],
+      })
+      expect(changed.ok).toBe(true)
+      release.resolve()
+      await inFlight
+      expect(view()).toMatchObject({
+        profile: { pricing: pricingB },
+        latestUsage: usage,
+        latestBlame: { estimatedWastedUsd: admittedWasteUsd, providerHitRate: 100_000 / 150_000 },
+        ledger: { turns: 1, readDiscountUsd: 0.1, writePremiumUsd: 0.05 },
+      })
+      await capture('Later prompt using the new override')
+      const ledger = view().ledger
+      expect(ledger.turns).toBe(2)
+      expect(ledger.readDiscountUsd).toBeCloseTo(0.7, 10)
+      expect(ledger.writePremiumUsd).toBeCloseTo(0.25, 10)
+    } finally {
+      release.resolve()
+      await runtime.dispose()
+    }
+  })
+})
+
 describe('CachelineHostRuntime', () => {
   it('compiles only reviewed signatures and rejects a stale review or contributor before committing', async () => {
     const { runtime, assemble, stream } = setup()
@@ -154,44 +478,127 @@ describe('CachelineHostRuntime', () => {
     await runtime.dispose()
   })
 
-  it('rejects immovable live sections, binds unreviewed CLI requests to live risk, and scopes revocation by contributor', async () => {
+  it('rejects approvals of absent sections, mismatched contributors, and immovable sections', async () => {
     const { runtime, assemble } = setup()
     await runtime.init()
     const approve = (sectionName: string) => runtime.handleAction({ type: 'approve-dynamic-section', sectionName })
-    for (const section of [{ name: 'absolute', complete: true }, { name: 'plan:policy' }, { name: 'tool:terminal' }]) {
-      await assemble([{ ...section, text: 'Stable' }])
-      expect(await approve(section.name)).toMatchObject({ ok: false, error: expect.stringMatching(/immovable/i) })
-    }
-    const name = 'shared'
-    for (const sourcePlugin of ['one', 'two', undefined]) {
-      await assemble([{ name, sourcePlugin, text: 'You must avoid changing the above.' }])
-      const added = await approve(name)
-      expect(added.ok).toBe(true)
-      expect(added.state.policy.approvedDynamicSections).toEqual([name])
-      expect(added.state.policy.approvedSectionRules.at(-1)).toEqual({
-        sectionName: name, sourcePlugin: sourcePlugin ?? null, approvedRiskLevel: 'high',
-        approvedRiskReasons: ['directive-language', 'imperative-rule', 'positional-reference'],
+    try {
+      const initialPolicy = runtime.getSnapshot().policy
+      const name = 'context'
+      await assemble([{ name, sourcePlugin: 'one', text: 'You must stop.' }])
+      const otherAgent = createMockAgent('s2')
+      const otherPrompt = { sections: [{ name: 'other', text: 'branch: main' }], contexts: [], variables: {} }
+      await runtime.handleSystemPromptAssemble(otherPrompt, { agent: otherAgent }, async () => otherPrompt)
+      const review = {
+        type: 'approve-dynamic-section', sectionName: name, sessionId: 's1', sourcePlugin: 'one',
+        reviewedRiskLevel: 'high', reviewedRiskReasons: ['imperative-rule'], switchModeTo: 'with-approved-overrides',
+      } as const
+      expect(await runtime.handleAction({ ...review, sessionId: 's2' })).toMatchObject({
+        ok: false, error: expect.stringMatching(/no live section.*requested session/i), state: { policy: initialPolicy },
       })
+      expect(await runtime.handleAction({ ...review, sourcePlugin: 'unseen' })).toMatchObject({
+        ok: false, error: expect.stringMatching(/contributor changed/i), state: { policy: initialPolicy },
+      })
+      await assemble([{ name: 'other', text: 'branch: main' }])
+      expect(await approve(name)).toMatchObject({ ok: false, error: expect.stringMatching(/no live section/i) })
+      expect(await runtime.handleAction(review)).toMatchObject({
+        ok: false, error: expect.stringMatching(/no live section/i), state: { policy: initialPolicy },
+      })
+      for (const [section, code] of [
+        [{ name: 'absolute', complete: true }, 'complete-section'],
+        [{ name: 'plan:policy' }, 'protected-anchor'],
+        [{ name: 'tool:terminal' }, 'instruction-section'],
+      ] as const) {
+        await assemble([{ ...section, text: 'Stable' }])
+        expect(await runtime.handleAction({ ...review, sectionName: section.name, sourcePlugin: null, reviewedRiskReasons: [code] }))
+          .toMatchObject({ ok: false, error: expect.stringMatching(/immovable/i), state: { policy: initialPolicy } })
+      }
+    } finally {
+      await runtime.dispose()
     }
-    const revoke = (sourcePlugin?: string | null) => runtime.handleAction({ type: 'revoke-dynamic-section', sectionName: name, sourcePlugin })
-    expect((await revoke(null)).state.policy.approvedSectionRules.map(rule => rule.sourcePlugin)).toEqual(['one', 'two'])
-    expect((await revoke('one')).state.policy.approvedSectionRules.map(rule => rule.sourcePlugin)).toEqual(['two'])
-    expect((await revoke()).state.policy).toMatchObject({ approvedSectionRules: [], approvedDynamicSections: [] })
-    expect((await approve('absent')).state.policy.approvedSectionRules).toEqual([{
-      sectionName: 'absent', sourcePlugin: null, approvedRiskLevel: 'low', approvedRiskReasons: [],
-    }])
-    const otherSource = await runtime.handleAction({ type: 'approve-dynamic-section', sectionName: name, sourcePlugin: 'unseen' })
-    expect(otherSource.state.policy.approvedSectionRules.at(-1)).toEqual({
-      sectionName: name, sourcePlugin: 'unseen', approvedRiskLevel: 'low', approvedRiskReasons: [],
-    })
-    await runtime.dispose()
+  })
+
+  it('requires risk coverage for medium and high sections and scopes approvals and revokes by contributor', async () => {
+    const { runtime, assemble } = setup()
+    await runtime.init()
+    const name = 'shared'
+    const request = { type: 'approve-dynamic-section', sectionName: name, sessionId: 's1' } as const
+    try {
+      await assemble([{ name, text: 'You should stop.' }])
+      expect(await runtime.handleAction(request)).toMatchObject({ ok: false, error: expect.stringMatching(/requires risk review/i) })
+      expect(await runtime.handleAction({ ...request, reviewedRiskLevel: 'medium' })).toMatchObject({
+        ok: false, error: expect.stringMatching(/requires risk review/i),
+      })
+      expect(await runtime.handleAction({ ...request, reviewedRiskLevel: 'medium', reviewedRiskReasons: ['directive-language'] }))
+        .toMatchObject({ ok: true })
+      const highText = 'You must avoid changing the above.'
+      const reasons = ['directive-language', 'imperative-rule', 'positional-reference'] as const
+      await assemble(['one', 'two'].map(sourcePlugin => ({ name, sourcePlugin, text: highText })))
+      expect(await runtime.handleAction(request)).toMatchObject({ ok: false, error: expect.stringMatching(/multiple contributors/i) })
+      for (const sourcePlugin of ['one', 'two']) {
+        const scoped = { ...request, sourcePlugin, switchModeTo: 'with-approved-overrides' } as const
+        expect(await runtime.handleAction(scoped)).toMatchObject({
+          ok: false, error: expect.stringMatching(/requires risk review/i), state: { policy: { mode: 'safe-context-only' } },
+        })
+        expect(await runtime.handleAction({ ...scoped, reviewedRiskLevel: 'medium', reviewedRiskReasons: reasons }))
+          .toMatchObject({ ok: false, error: expect.stringMatching(/risk.*changed/i) })
+        expect(await runtime.handleAction({ ...scoped, reviewedRiskLevel: 'high', reviewedRiskReasons: ['imperative-rule'] }))
+          .toMatchObject({ ok: false, error: expect.stringMatching(/risk.*changed/i) })
+        const added = await runtime.handleAction({ ...request, sourcePlugin, reviewedRiskLevel: 'high', reviewedRiskReasons: reasons })
+        expect(added.ok).toBe(true)
+        expect(added.state.policy.approvedDynamicSections).toEqual([name])
+        expect(added.state.policy.approvedSectionRules.at(-1)).toEqual({
+          sectionName: name, sourcePlugin, approvedRiskLevel: 'high', approvedRiskReasons: reasons,
+        })
+      }
+      const revoke = (sourcePlugin?: string | null) => runtime.handleAction({ type: 'revoke-dynamic-section', sectionName: name, sourcePlugin })
+      expect((await revoke(null)).state.policy.approvedSectionRules.map(rule => rule.sourcePlugin)).toEqual(['one', 'two'])
+      expect((await revoke('one')).state.policy.approvedSectionRules.map(rule => rule.sourcePlugin)).toEqual(['two'])
+      expect((await revoke()).state.policy).toMatchObject({ approvedSectionRules: [], approvedDynamicSections: [] })
+    } finally {
+      await runtime.dispose()
+    }
+  })
+
+  it('requires re-review of an insufficient low-risk rule and always protects the suffix', async () => {
+    const { runtime, assemble } = setup({ config: { approvedDynamicSections: ['context'] } })
+    await runtime.init()
+    const request = { type: 'approve-dynamic-section', sectionName: 'context', sessionId: 's1' } as const
+    const context = { name: request.sectionName, text: 'branch: main' }
+    const suffix = { name: 'deployment:persona-suffix', text: 'Identity' }
+    try {
+      await assemble([context, suffix])
+      expect(await runtime.handleAction(request)).toMatchObject({ ok: false, error: expect.stringMatching(/requires risk review/i) })
+      const low = await runtime.handleAction({ ...request, reviewedRiskLevel: 'low', reviewedRiskReasons: ['declarative-context'] })
+      expect(low.ok).toBe(true)
+
+      const changed = { ...context, text: 'You must stop.' }
+      const review = {
+        ...request, reviewedRiskLevel: 'high', reviewedRiskReasons: ['imperative-rule'], switchModeTo: 'with-approved-overrides',
+      } as const
+      await assemble([suffix, changed])
+      expect(await runtime.handleAction(review)).toMatchObject({
+        ok: false, error: expect.stringMatching(/protected suffix/i), state: { policy: low.state.policy },
+      })
+      await assemble([changed, suffix])
+      const approved = await runtime.handleAction(review)
+      expect(approved).toMatchObject({ ok: true, state: { policy: { mode: 'with-approved-overrides' } } })
+      await assemble([suffix, changed])
+      expect(await runtime.handleAction(review)).toMatchObject({
+        ok: false, error: expect.stringMatching(/protected suffix/i), state: { policy: approved.state.policy },
+      })
+    } finally {
+      await runtime.dispose()
+    }
   })
 
   it('commits approval and mode once, and uses a single-use Undo scoped to the applied rule and later approvals', async () => {
     const write = vi.fn()
     const mem = createMemoryStorage({ beforeWrite: write })
-    const { runtime } = setup({ storage: mem.service })
+    const { runtime, assemble } = setup({ storage: mem.service })
     await runtime.init()
+    const sections = [{ name: 'a', text: 'branch: main' }, { name: 'b', text: 'version: 1' }]
+    await assemble(sections)
     const listener = vi.fn()
     runtime.subscribe(listener)
     const initial = runtime.getSnapshot()
@@ -215,11 +622,13 @@ describe('CachelineHostRuntime', () => {
 
     await runtime.handleAction({ type: 'set-mode', mode: 'observe-only' })
     const original = await runtime.handleAction({ type: 'approve-dynamic-section', sectionName: 'a' })
+    await assemble([{ ...sections[0]!, text: 'You should stop.' }, sections[1]!])
     const replace = await runtime.handleAction({
       type: 'approve-dynamic-section', sectionName: 'a', switchModeTo: 'with-approved-overrides',
       reviewedRiskLevel: 'medium', reviewedRiskReasons: ['directive-language'],
     })
     expect((await undo(replace.undoToken!)).state.policy).toEqual(original.state.policy)
+    await assemble(sections)
     const later = await approve('a')
     expect(await undo(original.undoToken!)).toMatchObject({ ok: false, state: { policy: later.state.policy } })
     expect((await undo(later.undoToken!)).state.policy).toEqual(original.state.policy)
@@ -227,8 +636,9 @@ describe('CachelineHostRuntime', () => {
   })
 
   it('expires evicted Undo tokens and retains the most recent 64 operations', async () => {
-    const { runtime } = setup()
+    const { runtime, assemble } = setup()
     await runtime.init()
+    await assemble(Array.from({ length: 65 }, (_, i) => ({ name: String(i), text: `value: ${i}` })))
     const tokens: string[] = []
     for (let i = 0; i < 65; i++) {
       tokens.push((await runtime.handleAction({ type: 'approve-dynamic-section', sectionName: String(i) })).undoToken!)
@@ -237,6 +647,34 @@ describe('CachelineHostRuntime', () => {
     expect(await runtime.handleAction({ type: 'undo-approval', undoToken: tokens[0]! })).toMatchObject({ ok: false, error: 'Undo token is no longer valid' })
     expect((await runtime.handleAction({ type: 'undo-approval', undoToken: tokens[1]! })).ok).toBe(true)
     await runtime.dispose()
+  })
+
+  it.each([
+    ['back to approved mode', ['observe-only', 'with-approved-overrides']],
+    ['a different mode', ['observe-only']],
+    ['the already active mode', ['with-approved-overrides']],
+  ] as const)('keeps an explicit mode decision when Undo follows a selection of %s', async (_label, modes) => {
+    const { runtime, assemble } = setup()
+    await runtime.init()
+    try {
+      await assemble([{ name: 'context', text: 'branch: main' }])
+      const approval = await runtime.handleAction({
+        type: 'approve-dynamic-section', sectionName: 'context', sessionId: 's1',
+        switchModeTo: 'with-approved-overrides',
+      })
+      expect(approval).toMatchObject({
+        ok: true, undoToken: expect.any(String), state: { policy: { mode: 'with-approved-overrides' } },
+      })
+      for (const mode of modes) expect((await runtime.handleAction({ type: 'set-mode', mode })).ok).toBe(true)
+
+      const result = await runtime.handleAction({ type: 'undo-approval', undoToken: approval.undoToken! })
+      expect(result).toMatchObject({
+        ok: true, message: 'Section approval revoked. Kept the newer compiler mode selection.',
+        state: { policy: { mode: modes.at(-1), approvedSectionRules: [] } },
+      })
+    } finally {
+      await runtime.dispose()
+    }
   })
 
   it('returns only metadata and variable spans and suppresses monetary blame for explicitly unverified routes', async () => {
@@ -279,14 +717,18 @@ describe('CachelineHostRuntime', () => {
   it('leaves policy, locks, profiles, ledger, revisions and Undo at the committed state on write failure', async () => {
     let failWrites = false
     const mem = createMemoryStorage({ beforeWrite() { if (failWrites) throw new Error('disk full') } })
-    const { runtime, stream } = setup({
+    const { runtime, stream, assemble } = setup({
       storage: mem.service, config: { keepaliveConfig: { circuitFailureThreshold: 1 } },
       llm: { stream: () => chunksOf([{ type: 'finish', reason: { kind: 'error' } }]) },
     })
     await runtime.init()
     await consume(stream('One turn'))
     await runtime.handleAction({ type: 'trigger-keepalive', sessionId: 's1' })
-    const first = await runtime.handleAction({ type: 'approve-dynamic-section', sectionName: 'existing' })
+    await assemble([{ name: 'existing', text: 'version: 1' }, { name: 'proposed', text: 'version: 2' }])
+    const first = await runtime.handleAction({
+      type: 'approve-dynamic-section', sectionName: 'existing', switchModeTo: 'with-approved-overrides',
+    })
+    expect(first.ok).toBe(true)
     const before = first.state
     expect(before.sessions[0]?.evaluation.circuitStatus).toBe('open')
     const persisted = mem.readGlobal()
@@ -312,9 +754,50 @@ describe('CachelineHostRuntime', () => {
     }
     expect(listener).not.toHaveBeenCalled()
     failWrites = false
-    expect((await runtime.handleAction({ type: 'undo-approval', undoToken: first.undoToken! })).ok).toBe(true)
+    expect(await runtime.handleAction({ type: 'undo-approval', undoToken: first.undoToken! })).toMatchObject({
+      ok: true, state: { policy: { approvedSectionRules: [], mode: 'safe-context-only' } },
+    })
     await runtime.dispose()
-    expect(mem.readGlobal()).toMatchObject({ policy: { approvedSectionRules: [], mode: before.policy.mode }, ledger: { global: { turns: 1 } } })
+    expect(mem.readGlobal()).toMatchObject({ policy: { approvedSectionRules: [], mode: 'safe-context-only' }, ledger: { global: { turns: 1 } } })
+  })
+
+  it('calculates lock duration from the host clock when its queued action commits', async () => {
+    const started = deferred()
+    const release = deferred()
+    let now = 1_000_000
+    const mem = createMemoryStorage({ beforeWrite: async () => {
+      started.resolve()
+      await release.promise
+    } })
+    const { runtime } = setup({ storage: mem.service, now: () => now })
+    await runtime.init()
+    try {
+      const blocker = runtime.handleAction({ type: 'set-mode', mode: 'observe-only' })
+      await started.promise
+      const lock = { type: 'set-overtime-lock', sessionId: 's1', enabled: true } as const
+      const locked = runtime.handleAction({ ...lock, durationMs: 900_000, expiresAtMs: now + 4_500_000 })
+      now += 25_000.7
+      release.resolve()
+      expect((await blocker).ok).toBe(true)
+      expect(await locked).toMatchObject({
+        ok: true, state: { sessions: [{ overtimeLock: { enabled: true, expiresAtMs: 1_925_001 } }] },
+      })
+      const expiresAtMs = now + 120_000
+      expect(await runtime.handleAction({ ...lock, expiresAtMs })).toMatchObject({
+        ok: true, state: { sessions: [{ overtimeLock: { enabled: true, expiresAtMs } }] },
+      })
+      for (const durationMs of [-1, NaN, Infinity, '1000', null]) {
+        expect(await runtime.handleAction({ ...lock, durationMs: durationMs as number })).toMatchObject({
+          ok: false, error: 'durationMs must be finite and non-negative',
+        })
+      }
+      expect(await runtime.handleAction({ ...lock, durationMs: 1e20 })).toMatchObject({
+        ok: false, error: 'durationMs produces an invalid lock expiry',
+      })
+    } finally {
+      release.resolve()
+      await runtime.dispose()
+    }
   })
 
   it('serializes guarded writes, keeps pending changes out of GET and notifications, and rejects both stale settings actions', async () => {
@@ -416,6 +899,7 @@ describe('CachelineHostRuntime', () => {
     expect(restored.getSnapshot()).toMatchObject({
       hostInstanceId: beforeHydration.hostInstanceId, revision: beforeHydration.revision + 1,
       policyRevision: beforeHydration.policyRevision + 1, globalLedger: { turns: 1, probes: 2 },
+      sessions: [{ recentProbes: [], lastTurnAtMs: null, latestUsage: null }],
     })
     await restored.dispose()
   })

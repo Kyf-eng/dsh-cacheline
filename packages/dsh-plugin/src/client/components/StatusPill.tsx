@@ -1,15 +1,16 @@
+/** @jsxRuntime classic */
+/** @jsx h */
+/** @jsxFrag Fragment */
+import { Fragment, h } from './jsx.js'
 import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import { useFormatter, type Formatter } from '../format.js'
 import type { CachelineSessionActions, StatusPillProps } from '../inject.js'
-import { derivePillSummary, findSession, type PillSummary } from '../selectors.js'
+import { derivePillSummary, findSession, LOCK_PRESETS, type PillSummary } from '../selectors.js'
 import css from './StatusPill.module.css'
 
 export type PillDensity = 'full' | 'compact' | 'minimal'
-
-/** One-click Overtime Lock from the dock is bounded; longer or indefinite locks live in the drawer. */
-export const PILL_LOCK_DURATION_MS = 30 * 60_000
 
 /** Density from the width actually available to the pill (dock width minus sibling pills). */
 export function densityForWidth(widthPx: number): PillDensity {
@@ -68,9 +69,9 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 function TtlRing({ progress }: { readonly progress: number }) {
   return (
     <svg className={css.ring} viewBox="0 0 16 16" aria-hidden="true" data-progress={progress.toFixed(3)}>
-      <circle className={css.ringTrack} cx="8" cy="8" r={RING_RADIUS} />
+      <circle className={css.rt} cx="8" cy="8" r={RING_RADIUS} />
       <circle
-        className={css.ringValue}
+        className={css.rv}
         cx="8"
         cy="8"
         r={RING_RADIUS}
@@ -133,58 +134,45 @@ function savingsText(summary: PillSummary, t: Translate, fmt: Formatter): string
   return t('pill.partialSavings', { amount: fmt.usd(summary.accountedNetSavingsUsd) })
 }
 
+/** The state in words: a live TTL is spelled out; every other state reads as its TTL or primary text. */
 function stateText(summary: PillSummary, t: Translate, fmt: Formatter): string {
-  switch (summary.state) {
-    case 'warm':
-    case 'expiring':
-      return fmt.clauses([
-        t(summary.state === 'warm' ? 'pill.warm' : 'pill.expiring'),
-        t('pill.ttlRemaining', { time: fmt.countdown(summary.remainingMs ?? 0) }),
-      ])
-    case 'expired':
-      return t('pill.expired')
-    case 'opaque':
-      return t('pill.opaque')
-    case 'unknown':
-      return t('pill.unknownTtl')
-    case 'generating':
-      return t('pill.generating')
-    case 'error':
-      return t(`pill.error.${summary.errorReason ?? 'connection'}`)
-    case 'empty':
-      return t('pill.empty')
-  }
+  const { state } = summary
+  return state === 'warm' || state === 'expiring'
+    ? fmt.clauses([t(`pill.${state}`), t('pill.ttlRemaining', { time: fmt.countdown(summary.remainingMs ?? 0) })])
+    : ttlText(summary, t, fmt) ?? primaryText(summary, t, fmt)
 }
 
+/** Same wording as the drawer's lock status line. */
 function lockText(summary: PillSummary, t: Translate, fmt: Formatter): string {
-  return summary.lockRemainingMs === null
-    ? t('pill.lockUntilStopped')
-    : t('pill.lockRemaining', { time: fmt.countdown(summary.lockRemainingMs) })
+  return fmt.labeled(t('ka.lock'), summary.lockRemainingMs === null
+    ? t('ka.ls.inf')
+    : t('ka.ls.on', { time: fmt.countdown(summary.lockRemainingMs) }))
 }
 
 function PillTooltip({ summary, t, fmt }: { readonly summary: PillSummary; readonly t: Translate; readonly fmt: Formatter }) {
-  const rate = (value: number | null) => (value === null ? t('pill.unreported') : t('pill.percent', { rate: fmt.percent(value) }))
+  const rate = (value: number | null) => (value === null ? t('pill.unreported') : `${fmt.percent(value)}%`)
   const disclosure = fmt.clauses([
     summary.unreportedTurns > 0 && fmt.plural('pill.unreportedTurns', summary.unreportedTurns),
     summary.unpricedTurns > 0 && fmt.plural('pill.unpricedTurns', summary.unpricedTurns),
+    summary.unpricedProbes > 0 && fmt.plural('pill.unpricedProbes', summary.unpricedProbes),
   ])
   return (
     <div className={css.tip}>
-      <span className={css.tipStrong}>{stateText(summary, t, fmt)}</span>
+      <span className={css.ts}>{stateText(summary, t, fmt)}</span>
       <span>{fmt.labeled(t('pill.providerHit'), rate(summary.observedHitRate))}</span>
-      <span className={css.tipMuted}>{fmt.labeled(t('pill.latestHit'), rate(summary.latestTurnHitRate))}</span>
+      <span className={css.tq}>{fmt.labeled(t('pill.latestHit'), rate(summary.latestTurnHitRate))}</span>
       {summary.netSavingsUsd !== null ? (
         <span>{t('pill.netSavings', { amount: fmt.usd(summary.netSavingsUsd) })}</span>
       ) : summary.turns > 0 ? (
         <>
           <span>{t('pill.savingsUndetermined')}</span>
-          <span className={css.tipMuted}>
+          <span className={css.tq}>
             {fmt.clauses([t('pill.partialSavings', { amount: fmt.usd(summary.accountedNetSavingsUsd) }), disclosure])}
           </span>
         </>
       ) : null}
       {summary.overtimeLocked && <span>{lockText(summary, t, fmt)}</span>}
-      {summary.stale && <span className={css.tipMuted}>{t('pill.staleNotice')}</span>}
+      {summary.stale && <span className={css.tq}>{t('pill.staleNotice')}</span>}
     </div>
   )
 }
@@ -204,10 +192,8 @@ function PillBody({ summary, density, hasSession, actions, t, fmt }: PillBodyPro
   const savings = savingsText(summary, t, fmt)
   const visibleSavings = density === 'full' ? savings : null
   const locked = summary.overtimeLocked
-  const lockLabel = locked
-    ? t('pill.lockDisable')
-    : t('pill.lockEnable', { duration: t('keepalive.preset30m') })
-  const lockTip = locked ? lockText(summary, t, fmt) : t('pill.lockHint')
+  // A fixed name with `aria-pressed` for the state; the duration detail lives in the tooltip.
+  const lockTip = locked ? lockText(summary, t, fmt) : t('pill.lockEnable', { duration: fmt.duration(LOCK_PRESETS['30m']!) })
 
   return (
     <span
@@ -245,9 +231,10 @@ function PillBody({ summary, density, hasSession, actions, t, fmt }: PillBodyPro
           type="button"
           className={css.lock}
           aria-pressed={locked}
-          aria-label={lockLabel}
+          aria-label={t('ka.lock')}
           disabled={!hasSession}
-          onClick={() => void actions.setOvertimeLock(!locked, locked ? null : PILL_LOCK_DURATION_MS)}
+          // A bounded one-click lock; the drawer then shows the 30-minute preset as pressed.
+          onClick={() => void (locked ? actions.setOvertimeLock(false) : actions.setLockPreset('30m'))}
         >
           <LockIcon locked={locked} />
         </button>

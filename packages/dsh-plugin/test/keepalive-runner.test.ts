@@ -11,6 +11,7 @@ import {
 } from '../src/host/index.js'
 
 const claude = resolveProviderProfile('anthropic', 'claude-sonnet-4-5')
+const PROMPT_CANARY = 'SECRET_PROMPT_CANARY_98765'
 
 function makeAgent(sessionId: string, opts?: { busy?: boolean; throwInMaintenance?: boolean }): DshAgent {
   const busy = opts?.busy ?? false
@@ -69,7 +70,9 @@ describe('KeepaliveRunner', () => {
       },
       agents: { list: () => [agent], get: id => id === 's1' ? agent : undefined },
       coordinator: coord,
-      getReplaySnapshot: id => id === 's1' ? { request: makeReplay('s1'), profile: claude, generation: 1 } : undefined,
+      getReplaySnapshot: id => id === 's1' ? {
+        request: makeReplay('s1'), profile: claude, generation: 1, sessionIncarnation: 1,
+      } : undefined,
       onProbeSettled: event => settled.push(event),
       now: () => nowMs,
       probeTimeoutMs: 5_000,
@@ -121,7 +124,7 @@ describe('KeepaliveRunner', () => {
       },
       agents: { list: () => [agent], get: () => agent },
       coordinator: coord,
-      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: appendProfile, generation: 1 }),
+      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: appendProfile, generation: 1, sessionIncarnation: 1 }),
       onProbeSettled: () => {},
       now: () => t0 + 10_000,
     })
@@ -150,7 +153,7 @@ describe('KeepaliveRunner', () => {
       llm: { stream: llmStream },
       agents: { list: () => [agent], get: () => agent },
       coordinator: coord,
-      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: claude, generation: 1 }),
+      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: claude, generation: 1, sessionIncarnation: 1 }),
       onProbeSettled: () => {},
       now: () => t0 + 270_000,
     })
@@ -163,7 +166,10 @@ describe('KeepaliveRunner', () => {
     await runner.dispose()
   })
 
-  it('escapes promptly when an uncooperative adapter ignores AbortSignal on timeout or caller cancellation', async () => {
+  it.each([
+    ['caller cancellation', 'Keepalive probe aborted'],
+    ['timeout', 'Keepalive probe timed out'],
+  ])('escapes promptly when an uncooperative adapter ignores AbortSignal on %s', async (cause, error) => {
     const coord = new KeepaliveCoordinator()
     const t0 = 1_000_000
     coord.recordTurnSnapshot({
@@ -195,22 +201,23 @@ describe('KeepaliveRunner', () => {
       },
       agents: { list: () => [agent], get: () => agent },
       coordinator: coord,
-      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: claude, generation: 1 }),
+      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: claude, generation: 1, sessionIncarnation: 1 }),
       onProbeSettled: e => settled.push(e),
       now: () => t0 + 10_000,
-      probeTimeoutMs: 5_000,
+      probeTimeoutMs: cause === 'timeout' ? 20 : 5_000,
       iteratorCleanupTimeoutMs: 30,
     })
 
     const caller = new AbortController()
     const pending = runner.triggerManual('s1', caller.signal)
-    setTimeout(() => caller.abort(new Error('caller cancelled')), 20)
+    if (cause === 'caller cancellation') setTimeout(() => caller.abort(new Error(PROMPT_CANARY)), 20)
     const outcome = await pending
 
     expect(outcome.status).toBe('aborted')
     expect(returnCalled).toBe(true)
     expect(settled).toHaveLength(1)
-    expect(settled[0]?.status).toBe('aborted')
+    expect(settled[0]).toMatchObject({ status: 'aborted', error })
+    expect(JSON.stringify(outcome)).not.toContain(PROMPT_CANARY)
     await runner.dispose()
   })
 
@@ -230,21 +237,24 @@ describe('KeepaliveRunner', () => {
       llm: {
         stream() {
           return (async function* (): AsyncIterable<DshStreamChunk> {
-            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UPSTREAM', message: '502 Bad Gateway' } } }
+            yield {
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: 'UPSTREAM', statusCode: 502, message: `502 Bad Gateway ${PROMPT_CANARY}` } },
+            }
           })()
         },
       },
       agents: { list: () => [agent], get: () => agent },
       coordinator: coord,
-      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: claude, generation: 1 }),
+      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: claude, generation: 1, sessionIncarnation: 1 }),
       onProbeSettled: () => {},
       now: () => nowMs,
     })
 
     nowMs += 270_000
     const r1 = await runner.triggerManual('s1')
-    expect(r1.status).toBe('error')
-    if (r1.status === 'error') expect(r1.error).toContain('502 Bad Gateway')
+    expect(r1).toMatchObject({ status: 'error', error: 'Keepalive probe failed (HTTP 502)' })
+    expect(JSON.stringify(r1)).not.toContain(PROMPT_CANARY)
 
     nowMs += 1_000
     const r2 = await runner.triggerManual('s1')
@@ -256,5 +266,44 @@ describe('KeepaliveRunner', () => {
     const r3 = await runner.triggerManual('s1')
     expect(r3).toEqual({ status: 'skipped', reason: 'circuit-open' })
     await runner.dispose()
+  })
+
+  it.each<{ label: string; failure?: unknown; status: 'error' | 'aborted'; error: string }>([
+    { label: 'timeout name', failure: new DOMException(PROMPT_CANARY, 'TimeoutError'), status: 'error', error: 'Keepalive probe timed out' },
+    { label: 'timeout text', failure: `Upstream timed out reading ${PROMPT_CANARY}`, status: 'error', error: 'Keepalive probe timed out' },
+    { label: 'abort name', failure: new DOMException(PROMPT_CANARY, 'AbortError'), status: 'aborted', error: 'Keepalive probe aborted' },
+    { label: 'disposal', failure: new Error(`Disposed during ${PROMPT_CANARY}`), status: 'aborted', error: 'Keepalive probe aborted' },
+    { label: 'HTTP status', failure: { status: 429, message: PROMPT_CANARY }, status: 'error', error: 'Keepalive probe failed (HTTP 429)' },
+    { label: 'invalid status', failure: { status: '429', statusCode: 599.5, message: PROMPT_CANARY }, status: 'error', error: 'Keepalive probe failed' },
+    ...['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND'].map(code => ({
+      label: code, failure: { code, message: PROMPT_CANARY }, status: 'error' as const, error: 'Keepalive probe failed (network error)',
+    })),
+    { label: 'unknown error', failure: new Error(PROMPT_CANARY), status: 'error', error: 'Keepalive probe failed' },
+    { label: 'stream without finish', status: 'error', error: 'Keepalive stream ended without a finish chunk' },
+  ])('publishes only a safe message for $label', async ({ failure, status, error }) => {
+    const coordinator = new KeepaliveCoordinator()
+    const now = 1_000_000
+    coordinator.recordTurnSnapshot({
+      sessionId: 's1', generation: 1, capturedAtMs: now,
+      usage: { inputTokens: 0, outputTokens: 1, cacheWriteTokens: 20_000 },
+    }, claude)
+    const agent = makeAgent('s1')
+    const settled = vi.fn()
+    const runner = new KeepaliveRunner({
+      llm: { async *stream() { if (failure !== undefined) throw failure } },
+      agents: { list: () => [agent], get: () => agent },
+      coordinator,
+      getReplaySnapshot: () => ({ request: makeReplay('s1'), profile: claude, generation: 1, sessionIncarnation: 1 }),
+      onProbeSettled: settled,
+      now: () => now,
+    })
+    try {
+      const outcome = await runner.triggerManual('s1')
+      expect(outcome).toMatchObject({ status, error, sessionIncarnation: 1 })
+      expect(settled).toHaveBeenCalledExactlyOnceWith(outcome)
+      expect(JSON.stringify(outcome)).not.toContain(PROMPT_CANARY)
+    } finally {
+      await runner.dispose()
+    }
   })
 })

@@ -1,16 +1,16 @@
-import { isSectionApprovalSatisfied, isSectionImmovable } from '@dsh-cacheline/core'
+// Core is imported for types only: a value import would pull the core barrel's top-level code into
+// the client bundle. The two approval helpers below are mirrored instead (parity-tested against core).
 import type {
   Attribution,
   BlameReport,
-  BreakpointStyle,
   ContributorHealth,
   DynamicSectionApproval,
   HealthGrade,
-  KeepaliveConfig,
-  KeepaliveReplayMode,
-  ProviderProfileOverride,
-  TtlKind,
-  XRaySegment,
+  KeepaliveEconomicsReason,
+  PromptMode,
+  SectionRisk,
+  SessionBlockReason,
+  SnapshotPartKind,
   XRaySegmentStatus,
 } from '@dsh-cacheline/core'
 import type {
@@ -20,7 +20,9 @@ import type {
   SessionSectionView,
 } from '../shared/protocol.js'
 import type { CachelineLinkState } from './optimistic.js'
-import type { HealthKindFilter, HealthSortField } from './ui-store.js'
+import type { HealthKindFilter, HealthSortField, LastApprovalInfo, LockMemo } from './ui-store.js'
+
+export * from './settings-draft.js'
 
 // ---------------------------------------------------------------------------------------------
 // Session lookup
@@ -43,246 +45,7 @@ export function findSession(view: CachelineStateSnapshot | null, sessionId: stri
 }
 
 // ---------------------------------------------------------------------------------------------
-// X-Ray bar layout
-
-export interface XRayBlock {
-  readonly index: number
-  /** Status of the largest member; a merged block never contains a `mutated` segment. */
-  readonly status: XRaySegmentStatus
-  readonly startByte: number
-  readonly endByte: number
-  readonly bytes: number
-  readonly estimatedTokens: number
-  /** Indices into the source `segments`, in byte order. */
-  readonly segmentIndices: readonly number[]
-  /** Representative (largest) member, used for hover, pin, and inspection. */
-  readonly primaryIndex: number
-  readonly leftPercent: number
-  readonly widthPercent: number
-}
-
-export interface XRayLayout {
-  readonly blocks: readonly XRayBlock[]
-  readonly minPx: number
-  readonly maxBlocks: number
-  /** Source segment index → block index. */
-  readonly blockOfSegment: readonly number[]
-  /** Block holding the culprit's own segment; `null` when the culprit is absent (e.g. removed). */
-  readonly culpritBlockIndex: number | null
-  /** Horizontal caret position of `firstDifferenceByte` (the boundary), in percent of the bar. */
-  readonly culpritLeftPercent: number | null
-}
-
-interface WorkBlock {
-  status: XRaySegmentStatus
-  startByte: number
-  endByte: number
-  bytes: number
-  tokens: number
-  members: number[]
-  primary: number
-  primaryBytes: number
-}
-
-const segmentBytes = (segment: XRaySegment): number => Math.max(0, segment.endByte - segment.startByte)
-
-function mergeable(a: WorkBlock, b: WorkBlock): boolean {
-  return a.status !== 'mutated' && b.status !== 'mutated'
-}
-
-function mergeBlocks(a: WorkBlock, b: WorkBlock): WorkBlock {
-  const keepA = a.primaryBytes >= b.primaryBytes
-  return {
-    status: keepA ? a.status : b.status,
-    startByte: Math.min(a.startByte, b.startByte),
-    endByte: Math.max(a.endByte, b.endByte),
-    bytes: a.bytes + b.bytes,
-    tokens: a.tokens + b.tokens,
-    members: [...a.members, ...b.members],
-    primary: keepA ? a.primary : b.primary,
-    primaryBytes: keepA ? a.primaryBytes : b.primaryBytes,
-  }
-}
-
-/** Pass 1: collapse adjacent runs of the same status. */
-function mergeSameStatusRuns(blocks: WorkBlock[], maxBlocks: number): WorkBlock[] {
-  const out: WorkBlock[] = []
-  let remaining = blocks.length
-  for (const block of blocks) {
-    const last = out.at(-1)
-    if (remaining > maxBlocks && last && last.status === block.status && mergeable(last, block)) {
-      out[out.length - 1] = mergeBlocks(last, block)
-      remaining--
-    } else {
-      out.push(block)
-    }
-  }
-  return out
-}
-
-/** Pass 2: fold slivers narrower than `minPx` into a neighbour (same status first, else the smaller one). */
-function absorbSlivers(blocks: WorkBlock[], maxBlocks: number, pxPerByte: number, minPx: number): WorkBlock[] {
-  const out = [...blocks]
-  let changed = true
-  while (changed && out.length > maxBlocks) {
-    changed = false
-    for (let i = 0; i < out.length && out.length > maxBlocks; i++) {
-      const block = out[i]!
-      if (block.status === 'mutated' || block.bytes * pxPerByte >= minPx) continue
-      const left = i > 0 && mergeable(out[i - 1]!, block) ? out[i - 1]! : null
-      const right = i + 1 < out.length && mergeable(block, out[i + 1]!) ? out[i + 1]! : null
-      if (!left && !right) continue
-      let useLeft: boolean
-      if (left && right) {
-        if (left.status === block.status && right.status !== block.status) useLeft = true
-        else if (right.status === block.status && left.status !== block.status) useLeft = false
-        else useLeft = left.bytes <= right.bytes
-      } else {
-        useLeft = left !== null
-      }
-      if (useLeft) {
-        out.splice(i - 1, 2, mergeBlocks(left!, block))
-        i -= 1
-      } else {
-        out.splice(i, 2, mergeBlocks(block, right!))
-      }
-      changed = true
-    }
-  }
-  return out
-}
-
-/** Pass 3: merge the smallest mergeable adjacent pair until the bar fits. */
-function mergeSmallestPairs(blocks: WorkBlock[], maxBlocks: number): WorkBlock[] {
-  const out = [...blocks]
-  while (out.length > maxBlocks) {
-    let best = -1
-    let bestBytes = Number.POSITIVE_INFINITY
-    for (let i = 0; i + 1 < out.length; i++) {
-      if (!mergeable(out[i]!, out[i + 1]!)) continue
-      const bytes = out[i]!.bytes + out[i + 1]!.bytes
-      if (bytes < bestBytes) {
-        bestBytes = bytes
-        best = i
-      }
-    }
-    if (best < 0) break
-    out.splice(best, 2, mergeBlocks(out[best]!, out[best + 1]!))
-  }
-  return out
-}
-
-/**
- * Widths proportional to bytes, with every block clamped up to `minPercent` and the deficit
- * taken proportionally from the wider blocks. Always sums to exactly 100.
- */
-function allocateWidths(bytes: readonly number[], minPercent: number): number[] {
-  const n = bytes.length
-  if (n === 0) return []
-  const total = bytes.reduce((sum, value) => sum + value, 0)
-  const raw = bytes.map((value) => (total > 0 ? (value / total) * 100 : 100 / n))
-  if (n * minPercent >= 100) return raw.map(() => 100 / n)
-
-  const fixed = new Set<number>()
-  const widths = [...raw]
-  for (;;) {
-    const free = raw.map((_, i) => i).filter((i) => !fixed.has(i))
-    const freeRaw = free.reduce((sum, i) => sum + raw[i]!, 0)
-    const remaining = 100 - fixed.size * minPercent
-    let clampedAny = false
-    for (const i of free) {
-      const width = freeRaw > 0 ? (raw[i]! / freeRaw) * remaining : remaining / free.length
-      widths[i] = width
-      if (width < minPercent) {
-        fixed.add(i)
-        clampedAny = true
-      }
-    }
-    if (!clampedAny) break
-  }
-  for (const i of fixed) widths[i] = minPercent
-
-  // Fold floating-point residue into the widest block so the bar never over/under-fills.
-  const residue = 100 - widths.reduce((sum, value) => sum + value, 0)
-  let widest = 0
-  for (let i = 1; i < n; i++) if (widths[i]! > widths[widest]!) widest = i
-  widths[widest] = widths[widest]! + residue
-  return widths
-}
-
-export function layoutXRay(
-  segments: readonly XRaySegment[],
-  totalBytes: number,
-  widthPx: number,
-  firstDifferenceByte?: number | null,
-  culpritSegmentIndex?: number | null,
-): XRayLayout {
-  const width = Number.isFinite(widthPx) && widthPx > 0 ? widthPx : 0
-  const minPx = Math.max(6, 0.015 * width)
-  const maxBlocks = Math.max(1, Math.floor(width / (minPx + 1)))
-  const sumBytes = segments.reduce((sum, segment) => sum + segmentBytes(segment), 0)
-  const scaleBytes = Math.max(sumBytes, Number.isFinite(totalBytes) ? totalBytes : 0)
-  const pxPerByte = scaleBytes > 0 ? width / scaleBytes : 0
-
-  let work: WorkBlock[] = segments.map((segment, index) => ({
-    status: segment.status,
-    startByte: segment.startByte,
-    endByte: segment.endByte,
-    bytes: segmentBytes(segment),
-    tokens: segment.estimatedTokens,
-    members: [index],
-    primary: index,
-    primaryBytes: segmentBytes(segment),
-  }))
-
-  if (work.length > maxBlocks) {
-    work = mergeSameStatusRuns(work, maxBlocks)
-    if (work.length > maxBlocks) work = absorbSlivers(work, maxBlocks, pxPerByte, minPx)
-    if (work.length > maxBlocks) work = mergeSmallestPairs(work, maxBlocks)
-  }
-
-  const minPercent = width > 0 ? (minPx / width) * 100 : 0
-  const widths = allocateWidths(work.map((block) => block.bytes), minPercent)
-  const blockOfSegment: number[] = new Array<number>(segments.length).fill(0)
-  let left = 0
-  const blocks: XRayBlock[] = work.map((block, index) => {
-    for (const member of block.members) blockOfSegment[member] = index
-    const laid: XRayBlock = {
-      index,
-      status: block.status,
-      startByte: block.startByte,
-      endByte: block.endByte,
-      bytes: block.bytes,
-      estimatedTokens: block.tokens,
-      segmentIndices: block.members,
-      primaryIndex: block.primary,
-      leftPercent: left,
-      widthPercent: widths[index]!,
-    }
-    left += widths[index]!
-    return laid
-  })
-
-  const culpritBlockIndex = culpritSegmentIndex !== undefined && culpritSegmentIndex !== null
-    ? (blockOfSegment[culpritSegmentIndex] ?? null)
-    : null
-  let culpritLeftPercent: number | null = null
-  if (typeof firstDifferenceByte === 'number' && Number.isFinite(firstDifferenceByte) && blocks.length > 0) {
-    const byte = firstDifferenceByte
-    const found = blocks.findIndex((block) => byte >= block.startByte && byte < block.endByte)
-    if (found < 0) {
-      // Before the first block, or at/after the end (a removed tail): pin the caret to that edge.
-      culpritLeftPercent = byte < blocks[0]!.startByte ? 0 : 100
-    } else {
-      const block = blocks[found]!
-      const span = block.endByte - block.startByte
-      const within = span > 0 ? Math.min(1, Math.max(0, (byte - block.startByte) / span)) : 0
-      culpritLeftPercent = Math.min(100, Math.max(0, block.leftPercent + within * block.widthPercent))
-    }
-  }
-
-  return { blocks, minPx, maxBlocks, blockOfSegment, culpritBlockIndex, culpritLeftPercent }
-}
+// Contributor identity
 
 /** Identity of a contributor, matching `contributorKey` in `@dsh-cacheline/core` (ledger.ts). */
 export function attributionKey(attribution: Attribution): string {
@@ -290,40 +53,45 @@ export function attributionKey(attribution: Attribution): string {
   return JSON.stringify([kind, sourcePlugin, sectionName, sourceKind, label])
 }
 
-/**
- * The segment that belongs to the culprit itself, matched by contributor identity — never by byte
- * position, which after a removal would point at the culprit's innocent successor. Prefers a changed
- * segment. `null` when the culprit is not in the current comparison (removed section or tail).
- */
-export function findCulpritSegmentIndex(blame: BlameReport | null): number | null {
-  if (blame === null || blame.culprit === null) return null
-  const key = attributionKey(blame.culprit.attribution)
-  const byte = blame.firstDifferenceByte
+type Segment = BlameReport['segments'][number]
+
+/** First segment of `attribution`'s contributor that `prefer` accepts, else its first `allow`ed one. */
+function findSegment(
+  blame: BlameReport,
+  attribution: Attribution,
+  prefer: (segment: Segment) => boolean,
+  allow: (segment: Segment) => boolean = () => true,
+): number | null {
+  const key = attributionKey(attribution)
   let fallback: number | null = null
   for (const [index, segment] of blame.segments.entries()) {
-    if (attributionKey(segment.attribution) !== key) continue
-    if (byte !== null && byte >= segment.startByte && byte < segment.endByte) return index
-    if (segment.status === 'mutated') return index
+    if (attributionKey(segment.attribution) !== key || !allow(segment)) continue
+    if (prefer(segment)) return index
     fallback ??= index
   }
   return fallback
+}
+
+/**
+ * The segment that belongs to the culprit itself, matched by contributor identity — never by byte
+ * position, which after a removal would point at the culprit's innocent successor. Prefers a changed
+ * segment. `null` when the culprit is not in the current comparison (removed section or tail): a
+ * difference at or past the end is a removal, and a segment wholly inside the matching prefix is an
+ * unchanged occurrence (e.g. a surviving duplicate) that can never be the culprit.
+ */
+export function findCulpritSegmentIndex(blame: BlameReport | null): number | null {
+  if (blame === null || blame.culprit === null) return null
+  const byte = blame.firstDifferenceByte
+  if (byte !== null && byte >= blame.nextBytes) return null
+  return findSegment(blame, blame.culprit.attribution, (segment) =>
+    (byte !== null && byte >= segment.startByte && byte < segment.endByte) || segment.status === 'mutated',
+  (segment) => byte === null || segment.endByte > byte)
 }
 
 /** Segments for a health-board contributor; changed ones first. */
 export function findContributorSegmentIndex(blame: BlameReport | null, attribution: Attribution): number | null {
-  if (blame === null) return null
-  const key = attributionKey(attribution)
-  let fallback: number | null = null
-  for (const [index, segment] of blame.segments.entries()) {
-    if (attributionKey(segment.attribution) !== key) continue
-    if (segment.status === 'mutated' || segment.status === 'invalidated-downstream') return index
-    fallback ??= index
-  }
-  return fallback
-}
-
-export function sameContributor(a: Attribution, b: Attribution): boolean {
-  return attributionKey(a) === attributionKey(b)
+  return blame === null ? null : findSegment(blame, attribution, (segment) =>
+    segment.status === 'mutated' || segment.status === 'invalidated-downstream')
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -350,6 +118,7 @@ export interface PillSummary {
   readonly accountedNetSavingsUsd: number
   readonly unreportedTurns: number
   readonly unpricedTurns: number
+  readonly unpricedProbes: number
   readonly turns: number
   readonly overtimeLocked: boolean
   readonly lockExpiresAtMs: number | null
@@ -360,7 +129,7 @@ export interface PillSummary {
 /** Fraction of the TTL under which a sliding cache counts as about to expire. */
 export const EXPIRING_FRACTION = 0.2
 
-const clamp01 = (value: number): number => Math.min(1, Math.max(0, value))
+export const clamp01 = (value: number): number => Math.min(1, Math.max(0, value))
 
 export function isSessionLocked(session: SessionCachelineView | null, serverNowMs: number): boolean {
   if (session === null) return false
@@ -368,6 +137,11 @@ export function isSessionLocked(session: SessionCachelineView | null, serverNowM
   if (lock === null) return session.evaluation.overtimeLocked
   if (!lock.enabled) return false
   return lock.expiresAtMs === undefined || lock.expiresAtMs > serverNowMs
+}
+
+/** Remaining time at or under which a sliding cache counts as expiring. */
+export function expiringThresholdMs(ttlMs: number | null, leadMs: number): number {
+  return ttlMs !== null && ttlMs > 0 ? Math.max(leadMs, ttlMs * EXPIRING_FRACTION) : leadMs
 }
 
 export function derivePillSummary(
@@ -408,9 +182,7 @@ export function derivePillSummary(
   } else if (remainingMs <= 0) {
     state = 'expired'
   } else {
-    const leadMs = policy?.keepaliveConfig.keepaliveLeadMs ?? 0
-    const threshold = ttlMs !== null && ttlMs > 0 ? Math.max(leadMs, ttlMs * EXPIRING_FRACTION) : leadMs
-    state = remainingMs <= threshold ? 'expiring' : 'warm'
+    state = remainingMs <= expiringThresholdMs(ttlMs, policy?.keepaliveConfig.keepaliveLeadMs ?? 0) ? 'expiring' : 'warm'
   }
 
   let ringProgress: number
@@ -432,6 +204,7 @@ export function derivePillSummary(
     accountedNetSavingsUsd: ledger?.accountedNetSavingsUsd ?? 0,
     unreportedTurns: ledger?.unreportedTurns ?? 0,
     unpricedTurns: ledger?.unpricedTurns ?? 0,
+    unpricedProbes: ledger?.unpricedProbes ?? 0,
     turns: ledger?.turns ?? 0,
     overtimeLocked,
     lockExpiresAtMs,
@@ -443,13 +216,31 @@ export function derivePillSummary(
 // ---------------------------------------------------------------------------------------------
 // Dynamic section approval
 
+const RISK_RANK = { low: 0, medium: 1, high: 2 } as const
+
+/** Mirror of core `isSectionImmovable` (linker.ts). */
+export function isSectionImmovable(risk: SectionRisk): boolean {
+  return risk.reasons.some(({ code }) => (
+    code === 'complete-section' || code === 'protected-anchor' || code === 'instruction-section'
+  ))
+}
+
+/** Mirror of core `isSectionApprovalSatisfied` (linker.ts). */
+export function isSectionApprovalSatisfied(
+  section: Pick<SessionSectionView, 'name' | 'sourcePlugin' | 'risk'>,
+  rule: DynamicSectionApproval,
+): boolean {
+  return section.name === rule.sectionName && (section.sourcePlugin ?? null) === (rule.sourcePlugin ?? null)
+    && RISK_RANK[section.risk.level] <= RISK_RANK[rule.approvedRiskLevel]
+    && section.risk.reasons.every(({ code }) => rule.approvedRiskReasons.includes(code))
+}
+
 export type ApproveBlockReason = 'not-live' | 'not-static-prefix' | 'protected' | 'immovable' | 'already-approved'
 
 export interface ApproveEligibility {
   readonly eligible: boolean
   readonly reason: ApproveBlockReason | null
   readonly section: SessionSectionView | null
-  /** High-risk sections need an explicit second confirmation before approval. */
   readonly highRisk: boolean
   /** An earlier approval exists but the live section's risk outgrew it. */
   readonly needsReview: boolean
@@ -476,8 +267,9 @@ export function findApprovalRule(
 
 /**
  * A live section can be approved into the dynamic tail when it sits in the static prefix, is not
- * immovable (protected anchor, complete or instruction section), and no approval already covers
- * its current risk. A rule whose reviewed risk no longer covers the live section needs re-review.
+ * immovable (protected anchor or tail, complete or instruction section), and no approval already
+ * covers its current risk. A rule whose reviewed risk no longer covers the live section needs
+ * re-review — but never inside the protected tail, which no re-review can make movable.
  */
 export function canApproveSection(
   section: SessionSectionView | null,
@@ -488,46 +280,52 @@ export function canApproveSection(
   const needsReview = section !== null && rule !== null && !isSectionApprovalSatisfied(section, rule)
   const block = (reason: ApproveBlockReason): ApproveEligibility => ({ eligible: false, reason, section, highRisk, needsReview })
   if (section === null) return block('not-live')
-  if (section.risk.reasons.some(({ code }) => code === 'protected-anchor')) return block('protected')
+  if (section.zone === 'protected-suffix' || section.risk.reasons.some(({ code }) => code === 'protected-anchor')) {
+    return block('protected')
+  }
   if (isSectionImmovable(section.risk)) return block('immovable')
   if (rule !== null && !needsReview) return block('already-approved')
   if (section.zone !== 'static-prefix' && !needsReview) return block('not-static-prefix')
   return { eligible: true, reason: null, section, highRisk, needsReview }
 }
 
-export interface ApprovedRuleView {
-  readonly rule: DynamicSectionApproval
-  /** Saved but not applied: overrides only apply in `with-approved-overrides` mode. */
-  readonly inactive: boolean
-  /** A live section with this name/plugin is no longer covered by the reviewed risk. */
-  readonly needsReview: boolean
+export type ApproveTier = 'low' | 'confirm'
+
+/** One click only for low risk that needs no re-review; everything else goes through a confirmation. */
+export function approveTier(section: SessionSectionView, needsReview: boolean): ApproveTier {
+  return section.risk.level === 'low' && !needsReview ? 'low' : 'confirm'
 }
 
-export function describeApprovedRules(
-  policy: CachelinePolicyView,
-  session: SessionCachelineView | null,
-): ApprovedRuleView[] {
-  const inactive = policy.mode !== 'with-approved-overrides'
-  return policy.approvedSectionRules.map((rule) => {
-    const live = findLiveSection(session, rule.sectionName, rule.sourcePlugin)
-    return { rule, inactive, needsReview: live !== null && !isSectionApprovalSatisfied(live, rule) }
-  })
+/** Whether `last` is the undoable approval of this rule's contributor. */
+export function isUndoable(last: LastApprovalInfo | null, name: string, sourcePlugin: string | null | undefined): boolean {
+  return last !== null && last.sectionName === name && last.sourcePlugin === (sourcePlugin ?? null)
+}
+
+/**
+ * `last` while its rule is still the one it approved; a rule revoked (or re-reviewed with another
+ * risk) elsewhere spends the token, so no stale Undo is offered for it.
+ */
+export function liveLastApproval(last: LastApprovalInfo | null, policy: CachelinePolicyView | null): LastApprovalInfo | null {
+  const rule = last === null ? null : findApprovalRule(policy, last.sectionName, last.sourcePlugin)
+  // Both reason lists are sorted and de-duplicated (host rules and the stored copy alike).
+  return rule !== null && (last!.approvedRiskLevel === undefined || JSON.stringify([rule.approvedRiskLevel, rule.approvedRiskReasons])
+    === JSON.stringify([last!.approvedRiskLevel, last!.approvedRiskReasons])) ? last : null
 }
 
 // ---------------------------------------------------------------------------------------------
 // Formatters
 
-/** Percent digits without the `%` sign; never rounds a partial value to 0 or 100. */
-export function formatPercent(ratio: number): string {
+/** Percent digits without the `%` sign; a partial value is never shown as 0 or 100 (`<0.01`, `>99.99`). */
+export function formatPercent(ratio: number, minDigits = 0): string {
   if (!Number.isFinite(ratio)) return '—'
   const percent = Math.min(100, Math.max(0, ratio * 100))
   if (percent === 0 || percent === 100) return String(percent)
-  for (let digits = 0; digits <= 2; digits++) {
+  for (let digits = minDigits; digits <= 2; digits++) {
     const text = percent.toFixed(digits)
     const rounded = Number(text)
     if (rounded > 0 && rounded < 100) return text
   }
-  return percent < 50 ? '0.01' : '99.99'
+  return percent < 50 ? '<0.01' : '>99.99'
 }
 
 const usdFormats = new Map<string, Intl.NumberFormat>()
@@ -536,10 +334,11 @@ function usdFormat(locale: string, digits: number): Intl.NumberFormat {
   const key = `${locale}|${digits}`
   let format = usdFormats.get(key)
   if (format === undefined) {
+    const options = { style: 'currency', currency: 'USD', minimumFractionDigits: digits, maximumFractionDigits: digits } as const
     try {
-      format = new Intl.NumberFormat(locale, { style: 'currency', currency: 'USD', minimumFractionDigits: digits, maximumFractionDigits: digits })
+      format = new Intl.NumberFormat(locale, options)
     } catch {
-      format = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: digits, maximumFractionDigits: digits })
+      format = new Intl.NumberFormat('en-US', options)
     }
     usdFormats.set(key, format)
   }
@@ -589,295 +388,670 @@ export function formatCountdown(ms: number): string {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Draft validation (mirrors `src/host/storage.ts` and the core keepalive config checks)
+// Hit cards
 
-export const KEEPALIVE_CONFIG_KEYS = [
-  'minCachedTokens',
-  'maxConsecutiveKeepalives',
-  'maxConcurrentSessions',
-  'maxSpendRatio',
-  'keepaliveLeadMs',
-  'opaqueProbeIntervalMs',
-  'circuitFailureThreshold',
-  'circuitCooldownMs',
-] as const satisfies readonly (keyof KeepaliveConfig)[]
-
-// Compile-time guard: the list above must name every KeepaliveConfig key.
-type MissingKeepaliveKey = Exclude<keyof KeepaliveConfig, (typeof KEEPALIVE_CONFIG_KEYS)[number]>
-const _keepaliveKeysComplete: [MissingKeepaliveKey] extends [never] ? true : never = true
-void _keepaliveKeysComplete
-
-export type KeepaliveConfigKey = (typeof KEEPALIVE_CONFIG_KEYS)[number]
-
-export const KEEPALIVE_INTEGER_KEYS: ReadonlySet<KeepaliveConfigKey> = new Set([
-  'maxConsecutiveKeepalives',
-  'maxConcurrentSessions',
-  'circuitFailureThreshold',
-])
-
-export type KeepaliveDraft = { readonly [K in KeepaliveConfigKey]: string }
-
-export type DraftFieldError =
-  | 'required' | 'number' | 'non-negative' | 'integer' | 'positive-integer' | 'ttl-required' | 'invalid'
-
-export type KeepaliveDraftResult =
-  | { readonly ok: true; readonly config: KeepaliveConfig; readonly patch: Partial<KeepaliveConfig> }
-  | { readonly ok: false; readonly errors: Partial<Record<KeepaliveConfigKey, DraftFieldError>> }
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
+export interface ProviderHitView {
+  readonly rate: number | null
+  readonly readTokens: number | null
+  /** inputTokens + cacheReadTokens + (cacheWriteTokens ?? 0) of the latest reported turn. */
+  readonly totalTokens: number | null
+  /** `earlier`: the rate belongs to the last settled turn, so no fraction is shown. */
+  readonly basis: 'this-turn' | 'earlier' | 'none'
+  readonly why: 'generating' | 'no-usage' | 'no-cache-fields' | null
 }
 
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value)
-}
-
-function isNonNegativeNumber(value: unknown): value is number {
-  return isFiniteNumber(value) && value >= 0
-}
-
-function hasOnlyFields(value: Record<string, unknown>, ...fields: string[]): boolean {
-  return Object.keys(value).every((field) => fields.includes(field))
-}
-
-/** Same rules as the host's persisted-config check and `KeepaliveCoordinator.updateConfig`. */
-export function isValidKeepaliveConfig(value: unknown): value is KeepaliveConfig {
-  return isRecord(value)
-    && KEEPALIVE_CONFIG_KEYS.every((key) => isNonNegativeNumber(value[key]))
-    && Number.isSafeInteger(value.maxConsecutiveKeepalives)
-    && Number.isSafeInteger(value.maxConcurrentSessions)
-    && Number.isSafeInteger(value.circuitFailureThreshold)
-}
-
-export function keepaliveDraftFrom(config: KeepaliveConfig): KeepaliveDraft {
-  const draft = {} as Record<KeepaliveConfigKey, string>
-  for (const key of KEEPALIVE_CONFIG_KEYS) draft[key] = String(config[key])
-  return draft
-}
-
-function parseDraftNumber(text: string, integer: boolean): number | DraftFieldError {
-  const trimmed = text.trim()
-  if (trimmed === '') return 'required'
-  const value = Number(trimmed)
-  if (!Number.isFinite(value)) return 'number'
-  if (value < 0) return 'non-negative'
-  if (integer && !Number.isSafeInteger(value)) return 'integer'
-  return value
-}
-
-/** Validates every field and returns only the keys that differ from `current`. */
-export function validateKeepaliveDraft(draft: KeepaliveDraft, current: KeepaliveConfig): KeepaliveDraftResult {
-  const errors: Partial<Record<KeepaliveConfigKey, DraftFieldError>> = {}
-  const config = { ...current } as Record<KeepaliveConfigKey, number>
-  const patch: Partial<Record<KeepaliveConfigKey, number>> = {}
-  for (const key of KEEPALIVE_CONFIG_KEYS) {
-    const parsed = parseDraftNumber(draft[key], KEEPALIVE_INTEGER_KEYS.has(key))
-    if (typeof parsed === 'string') {
-      errors[key] = parsed
-      continue
-    }
-    config[key] = parsed
-    if (!Object.is(parsed, current[key])) patch[key] = parsed
+/**
+ * Provider-reported hit rate of the latest turn, computed like core's `computeProviderHitRate` from
+ * that turn's own usage (so a ledger reset never blanks it). Only a turn without reported cache reads
+ * (e.g. still streaming) falls back to an earlier turn's rate. `null` is never shown as 0%.
+ */
+export function deriveProviderHit(session: SessionCachelineView): ProviderHitView {
+  const usage = session.latestUsage
+  const read = usage?.cacheReadTokens
+  const write = usage?.cacheWriteTokens ?? 0
+  // Every bucket non-negative (a NaN fails too) and a finite, positive total.
+  if (usage && read !== undefined && Math.min(usage.inputTokens, read, write) >= 0) {
+    const total = usage.inputTokens + read + write
+    if (total > 0 && Number.isFinite(total)) return { rate: read / total, readTokens: read, totalTokens: total, basis: 'this-turn', why: null }
   }
-  if (Object.keys(errors).length > 0 || !isValidKeepaliveConfig(config)) return { ok: false, errors }
-  return { ok: true, config, patch }
+  const rate = session.latestBlame?.providerHitRate ?? session.ledger.latestTurnHitRate
+  const none = { rate: null, readTokens: null, totalTokens: null } as const
+  if (rate === null) {
+    return { ...none, basis: 'none', why: usage === null ? (session.isGenerating ? 'generating' : 'no-usage') : 'no-cache-fields' }
+  }
+  return { ...none, rate, basis: 'earlier', why: null }
 }
 
-function isPricing(value: unknown): boolean {
-  return isRecord(value)
-    && hasOnlyFields(value, 'inputRate', 'outputRate', 'cacheReadRate', 'cacheWriteRate')
-    && [value.inputRate, value.outputRate, value.cacheReadRate, value.cacheWriteRate].every(isNonNegativeNumber)
+export interface LocalMatchView {
+  readonly ratio: number | null
+  readonly matchedBytes: number | null
+  readonly totalBytes: number | null
 }
 
-/** Client mirror of the host's strict `isValidProviderOverride` (`src/host/storage.ts`). */
-export function isValidProviderOverride(value: unknown): value is ProviderProfileOverride {
-  if (!isRecord(value) || !hasOnlyFields(
-    value,
-    'provider', 'model', 'ttlKind', 'ttlMs', 'autoKeepaliveDefault',
-    'breakpointStyle', 'maxBreakpoints', 'keepaliveReplayMode',
-    'probeInputTokens', 'pricing', 'verified',
-  )) return false
-
-  const {
-    provider, model, ttlKind, ttlMs, autoKeepaliveDefault, breakpointStyle,
-    maxBreakpoints, keepaliveReplayMode, probeInputTokens, pricing, verified,
-  } = value
-  if (ttlKind === 'sliding' && (ttlMs === undefined || ttlMs === null)) return false
-  return (provider === undefined || typeof provider === 'string')
-    && (model === undefined || typeof model === 'string')
-    && (ttlKind === undefined || ttlKind === 'sliding' || ttlKind === 'long-opaque' || ttlKind === 'unknown')
-    && (ttlMs === undefined || ttlMs === null || (isFiniteNumber(ttlMs) && Number.isSafeInteger(ttlMs) && ttlMs > 0))
-    && (autoKeepaliveDefault === undefined || typeof autoKeepaliveDefault === 'boolean')
-    && (breakpointStyle === undefined || breakpointStyle === 'implicit-prefix'
-      || breakpointStyle === 'anthropic-cache-control' || breakpointStyle === 'none')
-    && (maxBreakpoints === undefined || (isNonNegativeNumber(maxBreakpoints) && Number.isSafeInteger(maxBreakpoints)))
-    && (keepaliveReplayMode === undefined || keepaliveReplayMode === 'exact-replay' || keepaliveReplayMode === 'append-probe')
-    && (probeInputTokens === undefined || (isNonNegativeNumber(probeInputTokens) && Number.isSafeInteger(probeInputTokens)))
-    && (pricing === undefined || pricing === null || isPricing(pricing))
-    && (verified === undefined || typeof verified === 'boolean')
+/** Local byte-level prefix comparison; a local estimate, never provider billing. */
+export function deriveLocalMatch(blame: BlameReport | null): LocalMatchView {
+  if (blame === null || blame.nextBytes === 0) return { ratio: null, matchedBytes: null, totalBytes: null }
+  return { ratio: blame.localPrefixMatchRatio, matchedBytes: blame.matchingPrefixBytes, totalBytes: blame.nextBytes }
 }
 
-export interface PricingDraft {
-  readonly inputRate: string
-  readonly outputRate: string
-  readonly cacheReadRate: string
-  readonly cacheWriteRate: string
+// ---------------------------------------------------------------------------------------------
+// Unified segment table and strip
+
+export type RowStatus = 'hit' | 'diff' | 'shift' | 'collateral' | 'tail' | 'new' | 'none'
+/** `moved`: observed out of its original order; `last`: active but already last; `stuck`: static content follows it. */
+export type RowApproval = 'none' | 'moved' | 'last' | 'next' | 'stuck' | 'inactive' | 'review'
+
+export interface SegmentRow {
+  /** 0-based; the visible ordinal is `index + 1`. */
+  readonly index: number
+  /** Segment index used with `setHovered` / `setPinned`. */
+  readonly selectIndex: number
+  readonly status: RowStatus
+  readonly kind: SnapshotPartKind
+  /** Primary (largest) member; `null` in single mode. */
+  readonly attribution: Attribution | null
+  /** `null` for a grouped row (rendered as `seg.group.<kind>`). */
+  readonly label: string | null
+  readonly memberCount: number
+  /** Unique labels, bytes-descending, at most 5. */
+  readonly memberLabels: readonly string[]
+  readonly segmentIndices: readonly number[]
+  readonly startByte: number
+  readonly endByte: number
+  readonly bytes: number
+  /** Unchanged leading bytes of a split row (cached sliver before the first difference). */
+  readonly cachedBytes: number
+  /** Sum of core's `ceil(bytes / 4)` estimates; `null` in single mode (never fabricated). */
+  readonly estimatedTokens: number | null
+  readonly section: SessionSectionView | null
+  readonly variables: readonly string[]
+  /** Display numbers 1..N. */
+  readonly breakpoints: readonly number[]
+  readonly rule: DynamicSectionApproval | null
+  readonly approval: RowApproval
+  /** `lastApproval` targets this row's rule. */
+  readonly undoable: boolean
+  readonly isCulprit: boolean
 }
 
-/** `inherit` omits the field, `clear` sends an explicit `null`, `set` sends the typed value. */
-export type TriState = 'inherit' | 'clear' | 'set'
+export interface StripCell {
+  readonly rowIndex: number
+  readonly rowIndices: readonly number[]
+  readonly status: Exclude<RowStatus, 'none'>
+  readonly bytes: number
+  readonly startByte: number
+  readonly endByte: number
+  /** Breakpoint flag at the cell's right edge. */
+  readonly breakpoint: number | null
+}
 
-/** Editable row; empty strings mean "leave unset" so the override only patches what the user typed. */
-export interface ProviderOverrideDraft {
+export interface StripMark {
+  readonly cell: number | 'end'
+  /** Position of the first different byte inside the cell, 0..1 (the triangle's anchor). */
+  readonly at: number
+  /** Which way the label extends from the anchor, so it stays inside the strip near its edges. */
+  readonly align: 'start' | 'center' | 'end'
+  readonly kind: 'first-diff' | 'tail-removed'
+}
+
+export interface DetachedBreakpoint {
+  readonly number: number
+  readonly target: 'tool' | 'system-section'
+  readonly name: string
+}
+
+export interface OrphanRule {
+  readonly rule: DynamicSectionApproval
+  readonly inactive: boolean
+  readonly undoable: boolean
+}
+
+export interface SegmentTable {
+  readonly mode: 'compare' | 'single' | 'empty'
+  readonly generation: number | null
+  readonly rows: readonly SegmentRow[]
+  /** Empty unless `compare`. */
+  readonly cells: readonly StripCell[]
+  readonly mark: StripMark | null
+  readonly rowOfSelect: ReadonlyMap<number, number>
+  readonly culpritRow: number | null
+  readonly totalBytes: number
+  readonly totalTokens: number | null
+  readonly hitBytes: number
+  readonly collateralBytes: number
+  readonly collateralTokens: number
+  readonly detachedBreakpoints: readonly DetachedBreakpoint[]
+  readonly orphanRules: readonly OrphanRule[]
+}
+
+export const STRIP_MAX_CELLS = 24
+
+const ROW_STATUS: Readonly<Record<XRaySegmentStatus, RowStatus>> = {
+  cached: 'hit',
+  mutated: 'diff',
+  'invalidated-downstream': 'collateral',
+  'dynamic-tail': 'tail',
+  'new-tail': 'new',
+}
+
+/** Tools, and messages without an explicit section or plugin, collapse into runs. */
+const groupable = ({ kind, sectionName, sourcePlugin }: Attribution): boolean =>
+  kind === 'tool' || (kind === 'message' && sectionName === undefined && sourcePlugin === undefined)
+
+/**
+ * A contributor's consecutive segments: same status, or a cached sliver followed by its change. A
+ * section unit is one occurrence (`occ`, its live section index), so duplicates never coalesce.
+ */
+interface Unit {
+  readonly attribution: Attribution
   readonly key: string
-  readonly provider: string
-  readonly model: string
-  readonly ttlKind: '' | TtlKind
-  readonly ttlMode: TriState
-  readonly ttlMs: string
-  readonly autoKeepaliveDefault: '' | 'on' | 'off'
-  readonly breakpointStyle: '' | BreakpointStyle
-  readonly maxBreakpoints: string
-  readonly keepaliveReplayMode: '' | KeepaliveReplayMode
-  readonly probeInputTokens: string
-  readonly pricingMode: TriState
-  readonly pricing: PricingDraft
-  /** Always serialized explicitly, so an unchecked custom price can never authorize spending. */
-  readonly verified: boolean
+  readonly occ: number
+  status: RowStatus
+  members: number[]
+  bytes: number
+  cached: number
+  tokens: number
+  split: boolean
 }
 
-export type ProviderOverrideField =
-  | Exclude<keyof ProviderOverrideDraft, 'key' | 'pricing' | 'ttlMode' | 'pricingMode' | 'verified'>
-  | `pricing.${keyof PricingDraft}`
+type RowCore = Pick<SegmentRow, 'index' | 'selectIndex' | 'status' | 'kind' | 'attribution' | 'label' | 'memberCount'
+  | 'memberLabels' | 'segmentIndices' | 'startByte' | 'endByte' | 'bytes' | 'cachedBytes' | 'estimatedTokens' | 'section'>
 
-export type ProviderOverrideResult =
-  | { readonly ok: true; readonly value: ProviderProfileOverride }
-  | { readonly ok: false; readonly errors: Partial<Record<ProviderOverrideField, DraftFieldError>> }
+/**
+ * One table for both the strip and the segment list. Compare mode walks `blame.segments`
+ * (system-text offsets, so they line up with `latestSections`) whenever a comparison exists, even an
+ * empty one; single mode (turn 1) lists the compiled sections; tokens are core estimates and never
+ * invented when there is no comparison.
+ */
+export function buildSegmentRows(
+  session: SessionCachelineView,
+  policy: CachelinePolicyView,
+  lastApproval: LastApprovalInfo | null,
+): SegmentTable {
+  const blame = session.latestBlame
+  const segments = blame?.segments ?? []
+  const sections = session.latestSections
+  const compare = blame !== null
+  const rowOfSelect = new Map<number, number>()
+  let core: RowCore[]
+  let culpritRow: number | null = null
 
-const numberText = (value: number | null | undefined): string => (value === undefined || value === null ? '' : String(value))
-
-const triStateOf = (value: unknown): TriState => (value === undefined ? 'inherit' : value === null ? 'clear' : 'set')
-
-export function emptyPricingDraft(): PricingDraft {
-  return { inputRate: '', outputRate: '', cacheReadRate: '', cacheWriteRate: '' }
-}
-
-export function overrideToDraft(override: ProviderProfileOverride, key: string): ProviderOverrideDraft {
-  return {
-    key,
-    provider: override.provider ?? '',
-    model: override.model ?? '',
-    ttlKind: override.ttlKind ?? '',
-    ttlMode: triStateOf(override.ttlMs),
-    ttlMs: numberText(override.ttlMs),
-    autoKeepaliveDefault: override.autoKeepaliveDefault === undefined ? '' : override.autoKeepaliveDefault ? 'on' : 'off',
-    breakpointStyle: override.breakpointStyle ?? '',
-    maxBreakpoints: numberText(override.maxBreakpoints),
-    keepaliveReplayMode: override.keepaliveReplayMode ?? '',
-    probeInputTokens: numberText(override.probeInputTokens),
-    pricingMode: triStateOf(override.pricing),
-    pricing: override.pricing
-      ? {
-          inputRate: String(override.pricing.inputRate),
-          outputRate: String(override.pricing.outputRate),
-          cacheReadRate: String(override.pricing.cacheReadRate),
-          cacheWriteRate: String(override.pricing.cacheWriteRate),
-        }
-      : emptyPricingDraft(),
-    verified: override.verified === true,
-  }
-}
-
-export function emptyOverrideDraft(key: string): ProviderOverrideDraft {
-  return overrideToDraft({}, key)
-}
-
-export function validateProviderOverride(draft: ProviderOverrideDraft): ProviderOverrideResult {
-  const errors: Partial<Record<ProviderOverrideField, DraftFieldError>> = {}
-  const value: Record<string, unknown> = {}
-  const provider = draft.provider.trim()
-  const model = draft.model.trim()
-  if (provider) value.provider = provider
-  if (model) value.model = model
-  if (draft.ttlKind) value.ttlKind = draft.ttlKind
-
-  const sliding = draft.ttlKind === 'sliding'
-  if (draft.ttlMode === 'set') {
-    const text = draft.ttlMs.trim()
-    const ttl = Number(text)
-    if (text === '') errors.ttlMs = sliding ? 'ttl-required' : 'required'
-    else if (!Number.isSafeInteger(ttl) || ttl <= 0) errors.ttlMs = 'positive-integer'
-    else value.ttlMs = ttl
-  } else {
-    if (draft.ttlMode === 'clear') value.ttlMs = null
-    // The host rejects a sliding TTL kind without a concrete TTL.
-    if (sliding) errors.ttlMs = 'ttl-required'
-  }
-
-  if (draft.autoKeepaliveDefault) value.autoKeepaliveDefault = draft.autoKeepaliveDefault === 'on'
-  if (draft.breakpointStyle) value.breakpointStyle = draft.breakpointStyle
-  if (draft.keepaliveReplayMode) value.keepaliveReplayMode = draft.keepaliveReplayMode
-
-  for (const field of ['maxBreakpoints', 'probeInputTokens'] as const) {
-    if (draft[field].trim() === '') continue
-    const parsed = parseDraftNumber(draft[field], true)
-    if (typeof parsed === 'string') errors[field] = parsed
-    else value[field] = parsed
-  }
-
-  if (draft.pricingMode === 'clear') {
-    value.pricing = null
-  } else if (draft.pricingMode === 'set') {
-    const pricing: Record<string, number> = {}
-    for (const field of ['inputRate', 'outputRate', 'cacheReadRate', 'cacheWriteRate'] as const) {
-      const parsed = parseDraftNumber(draft.pricing[field], false)
-      if (typeof parsed === 'string') errors[`pricing.${field}`] = parsed
-      else pricing[field] = parsed
+  if (compare) {
+    // A section segment's wire span ends where its live section ends, which identifies the occurrence.
+    const occurrence = ({ attribution: a, endByte }: Segment): number => {
+      const at = a.kind !== 'section' ? -1 : sections.findIndex((s) => s.endByte > s.startByte && s.endByte >= endByte)
+      const live = sections[at]
+      return live && live.name === (a.sectionName ?? a.label) && (live.sourcePlugin ?? null) === (a.sourcePlugin ?? null) ? at : -1
     }
-    value.pricing = pricing
+    const units: Unit[] = []
+    for (const [index, segment] of segments.entries()) {
+      const { attribution } = segment
+      const key = attributionKey(attribution)
+      const occ = occurrence(segment)
+      const status = ROW_STATUS[segment.status]
+      const bytes = Math.max(0, segment.endByte - segment.startByte)
+      const unit = units.at(-1)
+      // A cached sliver joins its change only across the single split boundary.
+      const split = !!unit && !unit.split && unit.status === 'hit' && segments[unit.members.at(-1)!]!.endByte === segment.startByte
+      const same = attribution.kind !== 'section' || (occ >= 0 ? occ === unit?.occ : split && segment.startByte === blame.matchingPrefixBytes)
+      if (unit && unit.key === key && same && (unit.status === status || split)) {
+        if (unit.status !== status) {
+          unit.split = true
+          unit.cached = unit.bytes
+          unit.status = status
+        }
+        unit.members.push(index)
+        unit.bytes += bytes
+        unit.tokens += segment.estimatedTokens
+      } else {
+        units.push({ attribution, key, occ, status, members: [index], bytes, cached: 0, tokens: segment.estimatedTokens, split: false })
+      }
+    }
+    const groups: Unit[][] = []
+    for (const unit of units) {
+      const group = groups.at(-1)
+      const head = group?.[0]
+      if (head && !unit.split && !head.split && groupable(unit.attribution) && groupable(head.attribution)
+        && head.attribution.kind === unit.attribution.kind && head.status === unit.status) group!.push(unit)
+      else groups.push([unit])
+    }
+    const culprit = findCulpritSegmentIndex(blame)
+    const size = (i: number): number => segments[i]!.endByte - segments[i]!.startByte
+    core = groups.map((group, index) => {
+      const members = group.flatMap((unit) => unit.members)
+      const bySize = [...group].sort((a, b) => b.bytes - a.bytes)
+      const primary = bySize[0]!
+      let selectIndex = members[0]!
+      for (const member of members) {
+        rowOfSelect.set(member, index)
+        if (culprit === member) culpritRow = index
+        if (size(member) > size(selectIndex)) selectIndex = member
+      }
+      const { attribution } = primary
+      const startByte = segments[members[0]!]!.startByte
+      const endByte = segments[members.at(-1)!]!.endByte
+      const name = attribution.sectionName ?? attribution.label
+      return {
+        index,
+        selectIndex,
+        status: group[0]!.status,
+        kind: attribution.kind,
+        attribution,
+        label: group.length > 1 ? null : attribution.label,
+        memberCount: group.length,
+        memberLabels: [...new Set(bySize.map((unit) => unit.attribution.label))].slice(0, 5),
+        segmentIndices: members,
+        startByte,
+        endByte,
+        bytes: group.reduce((sum, unit) => sum + unit.bytes, 0),
+        cachedBytes: group.reduce((sum, unit) => sum + unit.cached, 0),
+        estimatedTokens: group.reduce((sum, unit) => sum + unit.tokens, 0),
+        section: attribution.kind !== 'section' ? null : sections[primary.occ] ?? findLiveSection(session, name, attribution.sourcePlugin),
+      }
+    })
+    // A changed row that is not the culprit's own only shifted (its predecessor was removed).
+    core = core.map((row) => (row.status === 'diff' && row.index !== culpritRow ? { ...row, status: 'shift' as const } : row))
+  } else {
+    core = sections.map((section, index) => {
+      rowOfSelect.set(index, index)
+      return {
+        index,
+        selectIndex: index,
+        status: 'none',
+        kind: 'section',
+        attribution: null,
+        label: section.name,
+        memberCount: 1,
+        memberLabels: [section.name],
+        segmentIndices: [index],
+        startByte: section.startByte,
+        endByte: section.endByte,
+        bytes: Math.max(0, section.endByte - section.startByte),
+        cachedBytes: 0,
+        estimatedTokens: null,
+        section,
+      }
+    })
   }
 
-  value.verified = Boolean(draft.verified)
-
-  if (Object.keys(errors).length > 0) return { ok: false, errors }
-  // Defence in depth: the assembled value must pass the exact host rule.
-  if (!isValidProviderOverride(value)) return { ok: false, errors: { ttlKind: 'invalid' } }
-  return { ok: true, value }
-}
-
-export type ProviderOverridesResult =
-  | { readonly ok: true; readonly overrides: readonly ProviderProfileOverride[]; readonly spendsMoney: boolean }
-  | { readonly ok: false; readonly errors: Readonly<Record<string, Partial<Record<ProviderOverrideField, DraftFieldError>>>> }
-
-/** Validates every row (keyed by `draft.key`); `spendsMoney` flags any `verified: true` override. */
-export function validateProviderOverrides(drafts: readonly ProviderOverrideDraft[]): ProviderOverridesResult {
-  const overrides: ProviderProfileOverride[] = []
-  const errors: Record<string, Partial<Record<ProviderOverrideField, DraftFieldError>>> = {}
-  for (const draft of drafts) {
-    const result = validateProviderOverride(draft)
-    if (result.ok) overrides.push(result.value)
-    else errors[draft.key] = result.errors
+  // Breakpoints: a system-section breakpoint ends at its section; core plans the tool breakpoint
+  // on the final tool. Numbers follow strip order; unresolvable ones continue the numbering.
+  const lastTool = compare ? segments.findLast((segment) => segment.attribution.kind === 'tool') : undefined
+  const attached: { readonly at: number; readonly row: number }[] = []
+  const loose: Omit<DetachedBreakpoint, 'number'>[] = []
+  for (const breakpoint of session.latestBreakpoints) {
+    const at = breakpoint.target === 'system-section' ? breakpoint.endByte : (lastTool?.endByte ?? null)
+    const row = at === null ? -1 : core.findIndex((candidate) => candidate.startByte < at && at <= candidate.endByte)
+    if (row < 0) loose.push({ target: breakpoint.target, name: breakpoint.name })
+    else attached.push({ at: at!, row })
   }
-  if (Object.keys(errors).length > 0) return { ok: false, errors }
-  return { ok: true, overrides, spendsMoney: overrides.some((override) => override.verified === true) }
+  attached.sort((a, b) => a.at - b.at)
+  const numberAt = new Map(attached.map(({ at }, i) => [at, i + 1]))
+
+  const usedRules = new Set<DynamicSectionApproval>()
+  const overrides = policy.mode === 'with-approved-overrides'
+  const rows: SegmentRow[] = core.map((row) => {
+    const { section } = row
+    const name = row.kind !== 'section' ? null : (section?.name ?? row.attribution?.sectionName ?? row.attribution?.label ?? null)
+    const plugin = section?.sourcePlugin ?? row.attribution?.sourcePlugin
+    const rule = name === null ? null : findApprovalRule(policy, name, plugin)
+    let approval: RowApproval = 'none'
+    if (rule !== null) {
+      usedRules.add(rule)
+      if (section === null) approval = 'inactive'
+      else if (!isSectionApprovalSatisfied(section, rule)) approval = 'review'
+      else if (!overrides || section.zone === 'protected-suffix') approval = 'inactive'
+      // Only observed order counts as a move: static content after it means it stopped short of the
+      // end (a barrier or a `complete` section), and an unmoved section was already last.
+      else if (section.zone === 'dynamic' || sections.some((other) => other.complete)) {
+        approval = sections.some((other) => other.zone === 'static-prefix' && other.startByte >= section.endByte) ? 'stuck'
+          : sections.indexOf(section) !== section.originalIndex ? 'moved' : 'last'
+      } else approval = 'next'
+    }
+    return {
+      ...row,
+      variables: [...new Set(section?.variables.map((variable) => variable.name) ?? [])],
+      breakpoints: attached.filter((entry) => entry.row === row.index).map(({ at }) => numberAt.get(at)!),
+      rule,
+      approval,
+      undoable: rule !== null && isUndoable(lastApproval, rule.sectionName, rule.sourcePlugin),
+      isCulprit: row.index === culpritRow,
+    }
+  })
+
+  let cells: StripCell[] = []
+  let mark: StripMark | null = null
+  let hitBytes = 0
+  let collateralBytes = 0
+  let collateralTokens = 0
+  if (compare) {
+    const boundaries = new Set(attached.map(({ at }) => at))
+    let cut = true
+    for (const [index, segment] of segments.entries()) {
+      const rowIndex = rowOfSelect.get(index)!
+      const raw = ROW_STATUS[segment.status]
+      const status = (raw === 'diff' ? rows[rowIndex]!.status : raw) as StripCell['status']
+      const bytes = Math.max(0, segment.endByte - segment.startByte)
+      if (segment.status === 'cached') hitBytes += bytes
+      if (segment.status === 'invalidated-downstream') {
+        collateralBytes += bytes
+        collateralTokens += segment.estimatedTokens
+      }
+      const prev = cells.at(-1)
+      if (prev && !cut && prev.rowIndex === rowIndex && prev.status === status) {
+        cells[cells.length - 1] = { ...prev, bytes: prev.bytes + bytes, endByte: segment.endByte }
+      } else {
+        cells.push({ rowIndex, rowIndices: [rowIndex], status, bytes, startByte: segment.startByte, endByte: segment.endByte, breakpoint: null })
+      }
+      cut = boundaries.has(segment.endByte)
+    }
+    cells = cells.map((cell) => {
+      const at = attached.find(({ at }) => cell.startByte < at && at <= cell.endByte)?.at
+      return at === undefined ? cell : { ...cell, breakpoint: numberAt.get(at)! }
+    })
+    cells = mergeCells(cells)
+    const byte = blame.firstDifferenceByte
+    const index = byte === null ? -1 : cells.findIndex((cell) => byte < cell.endByte)
+    if (byte !== null && byte >= blame.nextBytes) {
+      mark = { cell: 'end', at: 1, align: 'end', kind: 'tail-removed' }
+    } else if (index >= 0) {
+      const { startByte, endByte } = cells[index]!
+      const share = byte! / blame.nextBytes
+      mark = {
+        cell: index,
+        at: clamp01((byte! - startByte) / Math.max(1, endByte - startByte)),
+        align: share < 0.15 ? 'start' : share > 0.85 ? 'end' : 'center',
+        kind: 'first-diff',
+      }
+    }
+  }
+
+  return {
+    mode: compare ? 'compare' : rows.length > 0 ? 'single' : 'empty',
+    generation: blame?.generation ?? session.latestGeneration,
+    rows,
+    cells,
+    mark,
+    rowOfSelect,
+    culpritRow,
+    totalBytes: rows.reduce((sum, row) => sum + row.bytes, 0),
+    totalTokens: compare ? rows.reduce((sum, row) => sum + (row.estimatedTokens ?? 0), 0) : null,
+    hitBytes,
+    collateralBytes,
+    collateralTokens,
+    detachedBreakpoints: loose.map((entry, i) => ({ ...entry, number: attached.length + i + 1 })),
+    // Absent from this turn: no row and no live section (an empty live section has no row).
+    orphanRules: policy.approvedSectionRules.filter((rule) => !usedRules.has(rule)
+      && findLiveSection(session, rule.sectionName, rule.sourcePlugin) === null).map((rule) => ({
+      rule,
+      inactive: !overrides,
+      undoable: isUndoable(lastApproval, rule.sectionName, rule.sourcePlugin),
+    })),
+  }
 }
 
-/** Custom prices entered without the "verified" check: saved, but never used to authorize spend. */
-export function hasUnverifiedCustomPricing(draft: ProviderOverrideDraft): boolean {
-  return draft.pricingMode === 'set' && !draft.verified
+/**
+ * Merges the smallest adjacent pair until the strip fits. A first-difference cell never merges and no
+ * merge crosses a breakpoint; same-status pairs go first and the larger member keeps its status.
+ */
+function mergeCells(input: StripCell[]): StripCell[] {
+  const cells = [...input]
+  const fixed = (cell: StripCell) => cell.status === 'diff' || cell.status === 'shift'
+  while (cells.length > STRIP_MAX_CELLS) {
+    let best = -1
+    let bestScore = Number.POSITIVE_INFINITY
+    for (let i = 0; i + 1 < cells.length; i++) {
+      const a = cells[i]!
+      const b = cells[i + 1]!
+      if (fixed(a) || fixed(b) || a.breakpoint !== null) continue
+      // Different-status pairs rank after every same-status pair.
+      const score = a.bytes + b.bytes + (a.status === b.status ? 0 : Number.MAX_SAFE_INTEGER / 2)
+      if (score < bestScore) {
+        bestScore = score
+        best = i
+      }
+    }
+    if (best < 0) break
+    const a = cells[best]!
+    const b = cells[best + 1]!
+    const major = a.bytes >= b.bytes ? a : b
+    cells.splice(best, 2, {
+      rowIndex: major.rowIndex,
+      rowIndices: [...new Set([...a.rowIndices, ...b.rowIndices])],
+      status: major.status,
+      bytes: a.bytes + b.bytes,
+      startByte: a.startByte,
+      endByte: b.endByte,
+      breakpoint: b.breakpoint,
+    })
+  }
+  return cells
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compare notice (action banner)
+
+export type CompareNotice =
+  | { readonly kind: 'identical' | 'appended' }
+  | { readonly kind: 'tail'; readonly label: string }
+  | { readonly kind: 'mid'; readonly label: string; readonly fix: 'enable-compile' | null }
+  | { readonly kind: 'removed'; readonly label: string; readonly tail: boolean }
+  | { readonly kind: 'part'; readonly partKind: 'tool' | 'message'; readonly label: string }
+  | { readonly kind: 'approvable'; readonly section: SessionSectionView; readonly tier: ApproveTier; readonly needsReview: boolean }
+  | {
+      readonly kind: 'approved'
+      readonly section: SessionSectionView
+      readonly rule: DynamicSectionApproval
+      readonly active: boolean
+      readonly undoable: boolean
+    }
+  | {
+      readonly kind: 'blocked'
+      readonly label: string
+      readonly section: SessionSectionView | null
+      readonly reason: Exclude<ApproveBlockReason, 'already-approved'>
+    }
+  | { readonly kind: 'unknown' }
+
+/** What the first difference means and what (if anything) the user can do about it. */
+export function deriveCompareNotice(
+  session: SessionCachelineView,
+  policy: CachelinePolicyView,
+  table: SegmentTable,
+  lastApproval: LastApprovalInfo | null,
+): CompareNotice | null {
+  const blame = session.latestBlame
+  if (blame === null) return null
+  const byte = blame.firstDifferenceByte
+  if (byte === null) return { kind: blame.nextBytes > blame.previousBytes ? 'appended' : 'identical' }
+  if (blame.culprit === null) return { kind: 'unknown' }
+  const { attribution } = blame.culprit
+  const { label, kind } = attribution
+  const index = findCulpritSegmentIndex(blame)
+  if (index === null) return { kind: 'removed', label, tail: byte >= blame.nextBytes }
+  const name = attribution.sectionName ?? label
+  if (blame.segments[index]!.status === 'dynamic-tail') {
+    if (table.collateralBytes === 0) return { kind: 'tail', label }
+    const fix = policy.mode === 'observe-only' && findApprovalRule(policy, name, attribution.sourcePlugin) === null
+    return { kind: 'mid', label, fix: fix ? 'enable-compile' : null }
+  }
+  if (kind !== 'section') return { kind: 'part', partKind: kind, label }
+  const live = (table.culpritRow === null ? null : table.rows[table.culpritRow]?.section)
+    ?? findLiveSection(session, name, attribution.sourcePlugin)
+  if (live === null) return { kind: 'blocked', label, section: null, reason: 'not-live' }
+  const eligibility = canApproveSection(live, policy)
+  if (eligibility.eligible) {
+    return { kind: 'approvable', section: live, tier: approveTier(live, eligibility.needsReview), needsReview: eligibility.needsReview }
+  }
+  if (eligibility.reason === 'already-approved') {
+    const rule = findApprovalRule(policy, live.name, live.sourcePlugin)!
+    return {
+      kind: 'approved',
+      section: live,
+      rule,
+      active: policy.mode === 'with-approved-overrides',
+      undoable: isUndoable(lastApproval, rule.sectionName, rule.sourcePlugin),
+    }
+  }
+  return { kind: 'blocked', label, section: live, reason: eligibility.reason as Exclude<ApproveBlockReason, 'already-approved'> }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compile master switch and Overtime Lock
+
+export const isCompileOn = (mode: PromptMode): boolean => mode !== 'observe-only'
+
+export type LockPreset = '15m' | '30m' | '1h' | 'inf'
+
+export const LOCK_PRESETS: Readonly<Record<LockPreset, number | null>> = {
+  '15m': 15 * 60_000,
+  '30m': 30 * 60_000,
+  '1h': 60 * 60_000,
+  inf: null,
+}
+
+export const LOCK_PRESET_KEYS = Object.keys(LOCK_PRESETS) as LockPreset[]
+
+/** `null`/`undefined` is the open-ended lock; any other non-preset duration is `null`. */
+export function presetOfDuration(ms: number | null | undefined): LockPreset | null {
+  if (ms === null || ms === undefined) return 'inf'
+  return LOCK_PRESET_KEYS.find((preset) => LOCK_PRESETS[preset] === ms) ?? null
+}
+
+export interface LockView {
+  readonly preset: LockPreset | null
+  readonly expired: boolean
+  readonly expiresAtMs: number | null
+  readonly blockedReason: SessionBlockReason | null
+}
+
+const TRANSIENT_REASONS: ReadonlySet<string> = new Set(['not-due', 'in-flight', 'generating'])
+
+/**
+ * A finite lock only highlights the preset this client remembers setting with exactly this deadline;
+ * a lock of unknown origin highlights none (no guessing from the remaining time).
+ */
+export function deriveLockView(session: SessionCachelineView, memo: LockMemo | undefined, locked: boolean): LockView {
+  const lock = session.overtimeLock
+  const { evaluation } = session
+  const deadline = lock?.expiresAtMs
+  // An open circuit blocks renewal even while core still reports the earlier `not-due`.
+  const reason = evaluation.circuitStatus === 'open' ? 'circuit-open' : evaluation.eligible ? null : evaluation.reason
+  return {
+    preset: !locked ? null : deadline === undefined ? 'inf' : memo?.expiresAtMs === deadline ? memo.preset : null,
+    expired: !locked && lock !== null && lock.enabled && deadline !== undefined,
+    expiresAtMs: locked && deadline !== undefined ? deadline : null,
+    blockedReason: locked && reason !== null && !TRANSIENT_REASONS.has(reason) ? reason : null,
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// TTL card
+
+export interface TtlView {
+  /** Expiry visibility only; whether renewal is armed is `keeping`. */
+  readonly state: 'none' | 'opaque' | 'unknown' | 'timed'
+  readonly expiresAtMs: number | null
+  readonly ttlMs: number | null
+  readonly keeping: boolean
+  readonly source: 'builtin' | 'settings' | null
+  readonly blocked: SessionBlockReason | KeepaliveEconomicsReason | 'circuit-half-open' | null
+}
+
+/** Mirror of core `matchesSelector` (providers.ts): case-insensitive exact or `*` glob. */
+export function matchesRoute(value: string, selector: string | undefined): boolean {
+  if (selector === undefined) return true
+  const subject = value.trim().toLowerCase()
+  const pattern = selector.trim().toLowerCase()
+  if (!pattern.includes('*')) return subject === pattern
+  const parts = pattern.split(/\*+/)
+  const prefix = parts.shift() ?? ''
+  const suffix = parts.pop() ?? ''
+  if (!subject.startsWith(prefix) || !subject.endsWith(suffix)) return false
+  let offset = prefix.length
+  const end = subject.length - suffix.length
+  for (const part of parts) {
+    const found = subject.indexOf(part, offset)
+    if (found === -1 || found + part.length > end) return false
+    offset = found + part.length
+  }
+  return offset <= end
+}
+
+/**
+ * The circuit breaker outranks core's earlier `not-due`; a streaming reply refreshes the cache itself,
+ * so `generating` still counts as kept warm.
+ */
+export function deriveTtlView(session: SessionCachelineView, policy: CachelinePolicyView): TtlView {
+  const { evaluation, manualProbe, profile, provider, model } = session
+  const circuit = evaluation.circuitStatus === 'closed' ? null : evaluation.circuitStatus === 'open' ? 'circuit-open' : 'circuit-half-open'
+  const keeping = circuit === null && (evaluation.eligible || TRANSIENT_REASONS.has(evaluation.reason!))
+  const fromSettings = provider !== null && model !== null && policy.providerOverrides.some((override) =>
+    (override.ttlMs !== undefined || override.ttlKind !== undefined)
+    && matchesRoute(provider, override.provider) && matchesRoute(model, override.model))
+  return {
+    state: session.latestGeneration === null ? 'none'
+      : profile?.ttlKind === 'long-opaque' ? 'opaque'
+        : evaluation.expiresAtMs === null ? 'unknown' : 'timed',
+    expiresAtMs: evaluation.expiresAtMs,
+    ttlMs: profile?.ttlMs ?? null,
+    keeping,
+    source: fromSettings ? 'settings' : profile !== null ? 'builtin' : null,
+    // While kept warm, the next automatic renewal fails the same economics check as a manual one.
+    blocked: circuit ?? (!keeping ? evaluation.reason
+      : !manualProbe.eligible && manualProbe.economics !== null && !manualProbe.economics.allowed
+        ? manualProbe.reason as SessionBlockReason
+        : null),
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Health board
 
+export interface HealthReason {
+  readonly code: 'stable' | 'none' | 'always' | 'often' | 'heavy'
+  readonly turns: number
+  readonly count: number
+  /** A section with an approval rule while overrides apply. */
+  readonly moved: boolean
+  readonly lowConfidence: boolean
+}
+
+export interface HealthRowView {
+  readonly entry: ContributorHealth
+  readonly key: string
+  readonly score: number
+  readonly rate: number
+  readonly reason: HealthReason
+}
+
+export interface HealthOverview {
+  readonly tracked: number
+  readonly wastedTokens: number
+  readonly attention: number
+  readonly counts: Readonly<Record<HealthGrade, number>>
+}
+
 export interface HealthBoardQuery {
   readonly sort: HealthSortField
+  readonly desc: boolean
   readonly kind: HealthKindFilter
   readonly hideA: boolean
 }
 
-/** Worst grade first. */
-const GRADE_RANK: Readonly<Record<HealthGrade, number>> = { F: 0, D: 1, C: 2, B: 3, A: 4 }
+export const HEALTH_GRADES: readonly HealthGrade[] = ['A', 'B', 'C', 'D', 'F']
+
+type Range = readonly [number, number]
+
+/** Score band (high → low) and the rate / token / byte ranges of `computeContributorGrade`. */
+const BANDS: Readonly<Record<Exclude<HealthGrade, 'A'>, readonly [number, number, Range, Range, Range]>> = {
+  B: [89, 75, [0, 0.1], [0, 1e3], [0, 4e3]],
+  C: [74, 55, [0.1, 0.25], [1e3, 1e4], [4e3, 4e4]],
+  D: [54, 35, [0.25, 0.5], [1e4, 5e4], [4e4, 2e5]],
+  F: [34, 0, [0.5, 1], [5e4, 5e5], [2e5, 2e6]],
+}
+
+const frac = (value: number, [lo, hi]: Range): number => clamp01((value - lo) / (hi - lo))
 
 export function invalidationRate(entry: ContributorHealth): number {
   return entry.comparedTurns > 0 ? entry.invalidations / entry.comparedTurns : 0
@@ -888,19 +1062,67 @@ export function isLowConfidence(entry: ContributorHealth): boolean {
   return confidence === 'unknown' || confidence === 'section-name-only'
 }
 
-export function selectFilteredHealthBoard(
+/** Rate fraction and waste fraction of an entry inside its grade's band. */
+function bandFractions(entry: ContributorHealth): readonly [number, number] {
+  const [, , rate, tokens, bytes] = BANDS[entry.grade === 'A' ? 'B' : entry.grade]
+  return [frac(invalidationRate(entry), rate), Math.max(frac(entry.estimatedWastedTokens, tokens), frac(entry.wastedBytes, bytes))]
+}
+
+/** The host grade is authoritative; the score only orders entries inside the grade's band. */
+export function healthScore(entry: ContributorHealth): number {
+  if (entry.grade === 'A') return 100
+  const [hi, lo] = BANDS[entry.grade]
+  return Math.round(hi - Math.max(...bandFractions(entry)) * (hi - lo))
+}
+
+/** A plain-language reason derived from the counters only; never a guessed cause. */
+export function describeHealth(entry: ContributorHealth, policy: CachelinePolicyView | null): HealthReason {
+  const { attribution, comparedTurns: turns, invalidations: count } = entry
+  const [rateFraction, wasteFraction] = bandFractions(entry)
+  const code = turns === 0 ? 'none'
+    : count === 0 ? 'stable'
+      : invalidationRate(entry) >= 0.9 && turns >= 3 ? 'always'
+        : wasteFraction > rateFraction ? 'heavy' : 'often'
+  return {
+    code,
+    turns,
+    count,
+    moved: attribution.kind === 'section' && policy?.mode === 'with-approved-overrides'
+      && findApprovalRule(policy, attribution.sectionName ?? attribution.label, attribution.sourcePlugin) !== null,
+    lowConfidence: isLowConfidence(entry),
+  }
+}
+
+/** Overview of the whole board (never filtered). */
+export function summarizeHealth(board: readonly ContributorHealth[]): HealthOverview {
+  const counts = { A: 0, B: 0, C: 0, D: 0, F: 0 }
+  let wastedTokens = 0
+  for (const entry of board) {
+    counts[entry.grade]++
+    wastedTokens += entry.estimatedWastedTokens
+  }
+  return { tracked: board.length, wastedTokens, attention: counts.C + counts.D + counts.F, counts }
+}
+
+export function selectHealthRows(
   board: readonly ContributorHealth[],
   query: HealthBoardQuery,
-): ContributorHealth[] {
-  const rows = board.filter((entry) =>
-    (query.kind === 'all' || entry.attribution.kind === query.kind) && !(query.hideA && entry.grade === 'A'))
-  const byWaste = (a: ContributorHealth, b: ContributorHealth): number =>
-    b.estimatedWastedTokens - a.estimatedWastedTokens || a.attribution.label.localeCompare(b.attribution.label)
-  const compare: Record<HealthSortField, (a: ContributorHealth, b: ContributorHealth) => number> = {
-    grade: (a, b) => GRADE_RANK[a.grade] - GRADE_RANK[b.grade] || byWaste(a, b),
-    wastedTokens: byWaste,
-    invalidations: (a, b) => b.invalidations - a.invalidations || byWaste(a, b),
-    invalidationRate: (a, b) => invalidationRate(b) - invalidationRate(a) || byWaste(a, b),
-  }
-  return rows.sort(compare[query.sort])
+  policy: CachelinePolicyView | null,
+): HealthRowView[] {
+  const rows = board
+    .filter((entry) => (query.kind === 'all' || entry.attribution.kind === query.kind) && !(query.hideA && entry.grade === 'A'))
+    .map((entry) => ({
+      entry,
+      key: attributionKey(entry.attribution),
+      score: healthScore(entry),
+      rate: invalidationRate(entry),
+      reason: describeHealth(entry, policy),
+    }))
+  const value = (row: HealthRowView): number => query.sort === 'score' ? row.score
+    : query.sort === 'invalidations' ? row.entry.invalidations
+      : query.sort === 'invalidationRate' ? row.rate : row.entry.estimatedWastedTokens
+  const sign = query.desc ? -1 : 1
+  return rows.sort((a, b) => sign * (value(a) - value(b))
+    || b.entry.estimatedWastedTokens - a.entry.estimatedWastedTokens
+    || a.entry.attribution.label.localeCompare(b.entry.attribution.label))
 }

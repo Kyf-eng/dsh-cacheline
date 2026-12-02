@@ -60,13 +60,13 @@ export function apply(ctx: Context): void {
       id: CACHELINE_TAB_ID,
       kind: CACHELINE_TAB_KIND,
       priority: 'extension',
-      title: () => t('drawer.title'),
+      title: () => t('dr.title'),
       guide: [
         {
           id: 'open',
           order: 60,
-          title: () => t('drawer.title'),
-          description: () => t('drawer.guideDescription'),
+          title: () => t('dr.title'),
+          description: () => t('dr.guide'),
           icon: IconLayersOutlineRegular,
         },
       ],

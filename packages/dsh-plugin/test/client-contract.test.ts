@@ -2,12 +2,15 @@ import { describe, expect, it } from 'vitest'
 import type { PromptSection } from '@dsh-cacheline/core'
 import {
   CachelineHostRuntime,
+  type CachelineStateSnapshot,
   type DshAgent,
   type DshAgentStatus,
   type DshStreamChunk,
 } from '../src/host/index.js'
 import { findCulpritSegmentIndex, findLiveSection, canApproveSection } from '../src/client/selectors.js'
+import { createCachelineStore } from '../src/client/store.js'
 import { checkSnapshot, isValidSnapshot } from '../src/client/validate.js'
+import { FakeTransport, flushMicrotasks } from './client-fixtures.js'
 
 // Contract test: the client's strict ingress validation must accept every snapshot the real Wave A
 // host runtime produces (a false rejection would blank the whole UI), and the client selectors must
@@ -39,7 +42,10 @@ function createRuntime() {
   const runtime = new CachelineHostRuntime({
     agents: { list: () => [agent], get: (id) => (id === 's1' ? agent : undefined) },
     sessions: { list: () => [agent.session], get: (id) => (id === 's1' ? agent.session : undefined) },
-    llm: { stream: () => chunksOf([{ type: 'finish', reason: { kind: 'stop' } }]) },
+    llm: { stream: () => chunksOf([
+      { type: 'usage', usage: { inputTokens: 0, outputTokens: 1, cacheReadTokens: 100_000, cacheWriteTokens: 0 } },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ]) },
     isAgentLoopRequest: () => true,
     now: () => now,
   })
@@ -59,6 +65,12 @@ function createRuntime() {
     ])))
   }
   return { runtime, turn }
+}
+
+function legacyWireSnapshot(snapshot: CachelineStateSnapshot): unknown {
+  // Protocol v1 before the three additive fields were published.
+  const sessions = snapshot.sessions.map(({ recentProbes: _probes, lastTurnAtMs: _turnAt, latestUsage: _usage, ...session }) => session)
+  return JSON.parse(JSON.stringify({ ...snapshot, sessions }))
 }
 
 describe('client ⇄ host snapshot contract', () => {
@@ -84,6 +96,19 @@ describe('client ⇄ host snapshot contract', () => {
     // The removed culprit is not blamed on whatever now starts at the first differing byte.
     expect(findCulpritSegmentIndex(blame)).toBeNull()
     expect(findLiveSection(session, 'custom:clock', 'clock-plugin')).toBeNull()
+
+    const keepalive = await runtime.handleAction({ type: 'trigger-keepalive', sessionId: 's1' })
+    expect(keepalive.ok).toBe(true)
+    expect(keepalive.state.sessions[0]).toMatchObject({
+      lastTurnAtMs: session.lastTurnAtMs,
+      latestUsage: session.latestUsage,
+      recentProbes: [{
+        atMs: snapshot.generatedAtMs, trigger: 'manual', status: 'success', cacheReadTokens: 100_000,
+        costUsd: expect.any(Number), error: null,
+      }],
+    })
+    expect(isValidSnapshot(keepalive.state)).toBe(true)
+    expect(checkSnapshot(JSON.parse(JSON.stringify(runtime.getSnapshot())))).toMatchObject({ kind: 'ok' })
 
     const live = findLiveSection(session, 'plugin:status', 'git')!
     expect(live).not.toBeNull()
@@ -120,5 +145,41 @@ describe('client ⇄ host snapshot contract', () => {
     const locked = await runtime.handleAction({ type: 'set-overtime-lock', sessionId: 's1', enabled: true, expiresAtMs: 2_000_000 })
     expect(isValidSnapshot(locked.state)).toBe(true)
     await runtime.dispose()
+  })
+
+  it('normalizes a pre-upgrade v1 snapshot at the store’s GET, SSE, and action-response entry points', async () => {
+    const { runtime, turn } = createRuntime()
+    const transport = new FakeTransport()
+    const store = createCachelineStore({ transport })
+    const normalized = (snapshot: CachelineStateSnapshot) => ({
+      ...snapshot,
+      sessions: snapshot.sessions.map(session => ({ ...session, recentProbes: [], lastTurnAtMs: null, latestUsage: null })),
+    })
+    try {
+      await runtime.init()
+      await turn([{ name: 'plugin:status', text: 'branch: main', sourcePlugin: 'git' }])
+      const hydrated = runtime.getSnapshot()
+      transport.gets[0]!.deferred.resolve(legacyWireSnapshot(hydrated))
+      await flushMicrotasks()
+      expect(store.getSnapshot().server).toEqual(normalized(hydrated))
+      expect(store.getSnapshot().view).toBe(store.getSnapshot().server)
+
+      await turn([{ name: 'plugin:status', text: 'branch: dev', sourcePlugin: 'git' }])
+      const streamed = runtime.getSnapshot()
+      transport.source.emit('snapshot', legacyWireSnapshot(streamed))
+      expect(store.getSnapshot().server).toEqual(normalized(streamed))
+      expect(store.getSnapshot().link.status).toBe('live')
+
+      const action = { type: 'set-overtime-lock', sessionId: 's1', enabled: true, expiresAtMs: 2_000_000 } as const
+      const pending = store.dispatch(action)
+      const response = await runtime.handleAction(action)
+      transport.posts[0]!.deferred.resolve({ ...response, state: legacyWireSnapshot(response.state) })
+      expect(await pending).toEqual({ ok: true })
+      expect(store.getSnapshot().server).toEqual(normalized(response.state))
+      expect(store.getSnapshot().view).toEqual(normalized(response.state))
+    } finally {
+      store.dispose()
+      await runtime.dispose()
+    }
   })
 })

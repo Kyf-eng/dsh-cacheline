@@ -1,6 +1,9 @@
-/* Mirrors DSH's composer StatsPills rhythm: 20px line, 1px/8px padding, small radius, tertiary at rest. */
+/* Mirrors DSH's composer StatsPills rhythm: 20px line, 1px/8px padding, small radius, tertiary at rest.
+   Local aliases match the drawer's accent and the contrast-safe warning text. */
 
 .anchor {
+  --p-acc:var(--dsw-alias-state-business-primary);
+  --p-warn:color-mix(in srgb,var(--dsw-alias-state-warn-label) 70%,var(--dsw-alias-label-primary));
   display: inline-flex;
   min-width: 0;
   font-family: var(--dsw-font-family);
@@ -19,12 +22,12 @@
 .lock {
   display: inline-flex;
   align-items: center;
-  box-sizing: border-box;
   border: none;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   font: inherit;
+  font-weight: 400;
   line-height: inherit;
   cursor: pointer;
 }
@@ -51,12 +54,10 @@
   height: 14px;
 }
 
-@media (hover: hover) {
-  .pill:hover,
-  .lock:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-    color: var(--dsw-alias-label-secondary);
-  }
+.pill:hover,
+.lock:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-secondary);
 }
 
 .pill:active,
@@ -66,13 +67,13 @@
 
 .pill:focus-visible,
 .lock:focus-visible {
-outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary));
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 1px;
 }
 
 .lock[aria-pressed='true'] {
   background: var(--dsw-alias-state-business-tertiary);
-  color: var(--dsw-alias-state-business-primary);
+  color: var(--p-acc);
 }
 
 .lock:disabled {
@@ -106,83 +107,68 @@ outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(
   height: 16px;
 }
 
-.ringTrack,
-.ringValue {
+.rt,
+.rv {
   fill: none;
   stroke-width: 2;
 }
 
-.ringTrack {
+.rt {
   stroke: var(--dsw-alias-border-l2);
 }
 
-.ringValue {
-  stroke: var(--dsw-alias-state-success-primary);
+.rv {
+  stroke: var(--p-acc);
   stroke-linecap: round;
-  transition: stroke-dashoffset 1s linear, stroke 0.2s ease;
 }
 
-.group[data-state='expiring'] .ringValue {
-  stroke: var(--dsw-alias-state-warn-primary);
+.group[data-state='expiring'] .rv {
+  stroke: var(--p-warn);
 }
 
 /* Expiring is also told apart by shape (dashed track) and text, never by color alone. */
-.group[data-state='expiring'] .ringTrack {
+.group[data-state='expiring'] .rt {
   stroke-dasharray: 1.5 1.5;
 }
 
 .group[data-state='expiring'] .ttl {
-  color: var(--dsw-alias-state-warn-label);
+  color: var(--p-warn);
   font-weight: 500;
 }
 
-.group[data-state='expired'] .ringTrack,
-.group[data-state='error'] .ringTrack {
+.group:is([data-state='expired'], [data-state='error']) .rt {
   stroke: var(--dsw-alias-state-error-primary);
 }
 
-.group[data-state='opaque'] .ringTrack {
-  stroke: var(--dsw-alias-chart-system, var(--dsw-alias-label-secondary));
+.group[data-state='opaque'] .rt {
+  stroke: var(--dsw-alias-label-tertiary);
   stroke-dasharray: 2 2.2;
 }
 
-.group[data-state='opaque'] .ringValue,
-.group[data-state='unknown'] .ringValue,
-.group[data-state='empty'] .ringValue {
+.group:is([data-state='opaque'], [data-state='unknown'], [data-state='empty']) .rv {
   stroke: transparent;
 }
 
-.group[data-state='unknown'] .ringTrack {
+.group[data-state='unknown'] .rt {
   stroke-dasharray: 1 2.4;
 }
 
-.group[data-state='generating'] .ringValue {
-  stroke: var(--dsw-alias-state-done-primary);
-}
-
-.group[data-state='generating'] .ring {
-  animation: spin 1.2s linear infinite;
-}
-
-.group[data-state='expired'] .label {
-  color: var(--dsw-alias-state-warn-label);
+.group[data-state='expired'] .ttl {
+  color: var(--p-warn);
 }
 
 .group[data-state='error'] .label {
   color: var(--dsw-alias-state-error-primary);
 }
 
-/* Last known values stay readable while reconnecting, visibly de-emphasized. */
-.group[data-stale='true'] .pill {
-  opacity: 0.6;
-}
-
+/* Last known values stay readable while reconnecting; the dotted underline and tooltip say they may be stale. */
 .group[data-stale='true'] .label {
   text-decoration: underline dotted var(--dsw-alias-border-l3);
   text-underline-offset: 3px;
 }
 
-/* Tooltip body (portaled) */
+/* Tooltip body (portaled). The rc.5 tooltip is dark in both themes, so text follows its own label
+   token (never the page's label colors, which are near-black in the light theme). */
 
 .tip {
   display: grid;
@@ -191,13 +177,13 @@ outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(
   font-variant-numeric: tabular-nums;
 }
 
-.tipStrong {
-  color: var(--dsw-alias-label-primary);
+.ts {
+  color: var(--dsw-alias-tooltip-label);
   font-weight: 600;
 }
 
-.tipMuted {
-  color: var(--dsw-alias-label-secondary);
+.tq {
+  opacity: 0.75;
 }
 
 @keyframes spin {
@@ -206,12 +192,12 @@ outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ringValue {
-    transition: none;
+@media (prefers-reduced-motion: no-preference) {
+  .rv {
+    transition: stroke-dashoffset 1s linear, stroke 0.2s ease;
   }
 
   .group[data-state='generating'] .ring {
-    animation: none;
+    animation: spin 1.2s linear infinite;
   }
 }

@@ -2,6 +2,7 @@ import type { DynamicSectionApproval, KeepaliveConfig, PromptMode, ProviderProfi
 import type { PropsLocale, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import type { CachelineActionPayload, SessionSectionView } from '../shared/protocol.js'
 import type { ActionKey, CachelineClientState } from './optimistic.js'
+import { findSession, LOCK_PRESETS, presetOfDuration, type LockPreset } from './selectors.js'
 import type { ServerClock } from './store-clock.js'
 import type { CachelineStore, DispatchResult } from './store.js'
 import type {
@@ -26,9 +27,18 @@ export interface CachelineSessionActions {
   /** Same actions, bound to another session (the drawer's session switcher). */
   forSession(sessionId: string): CachelineSessionActions
   openWorkbench(): void
-  /** `durationMs` of `null`/omitted keeps the lock until it is turned off. */
+  /**
+   * `durationMs` of `null`/omitted keeps the lock until it is turned off; a finite one is sent as is,
+   * so the host computes the deadline on its own clock. Once acknowledged, a preset duration is
+   * remembered with the host's exact deadline, so the drawer can show which preset is running.
+   */
   setOvertimeLock(enabled: boolean, durationMs?: number | null): Promise<DispatchResult>
+  /** Always enables (or re-arms from now) the lock for the preset's duration. */
+  setLockPreset(preset: LockPreset): Promise<DispatchResult>
+  /** An acknowledged active mode is also remembered as the mode the compile switch returns to. */
   setMode(mode: PromptMode): Promise<DispatchResult>
+  /** Off remembers the host's active mode and switches to `observe-only`; on restores the remembered mode. */
+  setCompileEnabled(on: boolean): Promise<DispatchResult>
   setPreserveSuffix(preserveSuffixPrecedence: boolean): Promise<DispatchResult>
   /**
    * One atomic `approve-dynamic-section` bound to the reviewed contributor and risk (and, with
@@ -39,6 +49,7 @@ export interface CachelineSessionActions {
   undoApproval(): Promise<DispatchResult>
   dismissApproval(): void
   dismissApprovalNotice(): void
+  /** Clears a matching undo token only once the host acknowledged the revoke. */
   revokeRule(rule: DynamicSectionApproval): Promise<DispatchResult>
   updateKeepaliveConfig(patch: Partial<KeepaliveConfig>, expectedPolicyRevision: number): Promise<DispatchResult>
   setProviderOverrides(overrides: readonly ProviderProfileOverride[], expectedPolicyRevision: number): Promise<DispatchResult>
@@ -55,7 +66,9 @@ export interface CachelineSessionActions {
   setHealthSort(field: HealthSortField): void
   setHealthKindFilter(filter: HealthKindFilter): void
   setHealthHideA(hide: boolean): void
-  setSettingsOpen(open: boolean): void
+  openSettings(ownerId: string): void
+  /** No-op unless `ownerId` owns the open dialog. */
+  closeSettings(ownerId: string): void
   setKeepaliveDraft(draft: KeepaliveSettingsDraft | null): void
   setOverridesDraft(draft: OverridesDraft | null): void
 }
@@ -96,6 +109,9 @@ export function bindSessionActions(
 ): CachelineSessionActions {
   const bound = new Map<string, CachelineSessionActions>()
   const dispatch = (action: CachelineActionPayload): Promise<DispatchResult> => store.dispatch(action)
+  // Remembered preferences follow acknowledged results only; a rejected or superseded intent is dropped.
+  const acked = (result: DispatchResult): boolean => result.ok && !result.superseded
+  const serverMode = (): PromptMode | undefined => store.getSnapshot().server?.policy.mode
 
   const create = (target: string): CachelineSessionActions => {
     const actions: CachelineSessionActions = {
@@ -110,15 +126,35 @@ export function bindSessionActions(
         return existing
       },
       openWorkbench,
-      setOvertimeLock(enabled, durationMs) {
-        if (!enabled) return dispatch({ type: 'set-overtime-lock', sessionId: target, enabled: false })
-        if (durationMs === undefined || durationMs === null) {
-          return dispatch({ type: 'set-overtime-lock', sessionId: target, enabled: true })
+      async setOvertimeLock(enabled, durationMs) {
+        const preset = enabled ? presetOfDuration(durationMs) : null
+        // A duration, never a client-clock deadline: clock skew cannot buy the wrong amount of time.
+        const result = await dispatch(enabled && typeof durationMs === 'number' && Number.isFinite(durationMs)
+          ? { type: 'set-overtime-lock', sessionId: target, enabled, durationMs: Math.round(Math.max(0, durationMs)) }
+          : { type: 'set-overtime-lock', sessionId: target, enabled })
+        if (acked(result)) {
+          // The memo matches the host's authoritative deadline by equality.
+          const deadline = findSession(store.getSnapshot().server, target)?.overtimeLock?.expiresAtMs
+          uiStore.rememberLock(target, preset === null ? null : { preset, expiresAtMs: preset === 'inf' ? null : deadline ?? null })
         }
-        const expiresAtMs = Math.round(store.clock.rawNow() + Math.max(0, durationMs))
-        return dispatch({ type: 'set-overtime-lock', sessionId: target, enabled: true, expiresAtMs })
+        return result
       },
-      setMode: (mode) => dispatch({ type: 'set-mode', mode }),
+      setLockPreset: (preset) => actions.setOvertimeLock(true, LOCK_PRESETS[preset]),
+      async setMode(mode) {
+        const result = await dispatch({ type: 'set-mode', mode })
+        if (mode !== 'observe-only' && acked(result)) uiStore.setLastActiveMode(mode)
+        return result
+      },
+      async setCompileEnabled(on) {
+        const current = store.getSnapshot().view?.policy.mode
+        // Until "off" is acknowledged, the host's own active mode is still the one to return to.
+        const host = serverMode()
+        const hostActive = host !== undefined && host !== 'observe-only' ? host : null
+        if (on) return current !== undefined && current !== 'observe-only' ? { ok: true } : actions.setMode(hostActive ?? uiStore.getSnapshot().lastActiveMode)
+        const result = await dispatch({ type: 'set-mode', mode: 'observe-only' })
+        if (hostActive !== null && acked(result)) uiStore.setLastActiveMode(hostActive)
+        return result
+      },
       setPreserveSuffix: (preserveSuffixPrecedence) => dispatch({ type: 'set-preserve-suffix', preserveSuffixPrecedence }),
       async approveSection(section, options) {
         const sourcePlugin = section.sourcePlugin ?? null
@@ -131,9 +167,9 @@ export function bindSessionActions(
           reviewedRiskReasons: section.risk.reasons.map((reason) => reason.code),
           ...(options?.switchMode ? { switchModeTo: 'with-approved-overrides' as const } : {}),
         })
-        if (result.ok && result.undoToken !== undefined) {
-          const appliedInMode = store.getSnapshot().server?.policy.mode
-            ?? (options?.switchMode ? 'with-approved-overrides' : 'safe-context-only')
+        if (acked(result) && options?.switchMode) uiStore.setLastActiveMode('with-approved-overrides')
+        if (acked(result) && result.undoToken !== undefined) {
+          const appliedInMode = serverMode() ?? (options?.switchMode ? 'with-approved-overrides' : 'safe-context-only')
           uiStore.setApprovalNotice(null)
           uiStore.setLastApproval({
             sessionId: target,
@@ -142,6 +178,8 @@ export function bindSessionActions(
             sourcePlugin,
             undoToken: result.undoToken,
             appliedInMode,
+            approvedRiskLevel: section.risk.level,
+            approvedRiskReasons: [...new Set(section.risk.reasons.map((reason) => reason.code))].sort(),
           })
         }
         return result
@@ -159,10 +197,13 @@ export function bindSessionActions(
       },
       dismissApproval: () => uiStore.setLastApproval(null),
       dismissApprovalNotice: () => uiStore.setApprovalNotice(null),
-      revokeRule(rule) {
+      async revokeRule(rule) {
+        const result = await dispatch({ type: 'revoke-dynamic-section', sectionName: rule.sectionName, sourcePlugin: rule.sourcePlugin ?? null })
         const last = uiStore.getSnapshot().lastApproval
-        if (last?.sectionName === rule.sectionName && last.sourcePlugin === (rule.sourcePlugin ?? null)) uiStore.setLastApproval(null)
-        return dispatch({ type: 'revoke-dynamic-section', sectionName: rule.sectionName, sourcePlugin: rule.sourcePlugin ?? null })
+        if (acked(result) && last?.sectionName === rule.sectionName && last.sourcePlugin === (rule.sourcePlugin ?? null)) {
+          uiStore.setLastApproval(null)
+        }
+        return result
       },
       updateKeepaliveConfig: (patch, expectedPolicyRevision) =>
         dispatch({ type: 'update-keepalive-config', patch, expectedPolicyRevision }),
@@ -175,17 +216,18 @@ export function bindSessionActions(
         : { type: 'reset-ledger', sessionId: resetTarget.sessionId }),
       clearActionError: (key) => store.clearActionError(key),
       reconnect: () => store.resync('manual'),
-      setTab: (tab) => uiStore.setTab(tab),
-      selectSession: (id) => uiStore.setSelectedSessionId(id),
-      setHovered: (generation, index) => uiStore.setHovered(target, generation, index),
-      setPinned: (generation, index) => uiStore.setPinned(target, generation, index),
-      setLedgerScope: (scope) => uiStore.setLedgerScope(scope),
-      setHealthSort: (field) => uiStore.setHealthSort(field),
-      setHealthKindFilter: (filter) => uiStore.setHealthKindFilter(filter),
-      setHealthHideA: (hide) => uiStore.setHealthHideA(hide),
-      setSettingsOpen: (open) => uiStore.setSettingsOpen(open),
-      setKeepaliveDraft: (draft) => uiStore.setKeepaliveDraft(draft),
-      setOverridesDraft: (draft) => uiStore.setOverridesDraft(draft),
+      setTab: uiStore.setTab,
+      selectSession: uiStore.setSelectedSessionId,
+      setHovered: (generation, index) => uiStore.setHovered(target, store.getHostInstanceId(), generation, index),
+      setPinned: (generation, index) => uiStore.setPinned(target, store.getHostInstanceId(), generation, index),
+      setLedgerScope: uiStore.setLedgerScope,
+      setHealthSort: uiStore.setHealthSort,
+      setHealthKindFilter: uiStore.setHealthKindFilter,
+      setHealthHideA: uiStore.setHealthHideA,
+      openSettings: uiStore.openSettings,
+      closeSettings: uiStore.closeSettings,
+      setKeepaliveDraft: uiStore.setKeepaliveDraft,
+      setOverridesDraft: uiStore.setOverridesDraft,
     }
     return actions
   }

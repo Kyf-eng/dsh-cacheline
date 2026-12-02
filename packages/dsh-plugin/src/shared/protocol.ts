@@ -17,6 +17,7 @@ import type {
   SectionRiskReasonCode,
   SectionVolatility,
   SessionEvaluation,
+  TokenUsage,
   ToolSchemaDrift,
 } from '@dsh-cacheline/core'
 
@@ -36,6 +37,15 @@ export interface SessionSectionView extends ByteSpan {
   readonly variables: readonly SessionSectionVariableView[]
 }
 
+export interface SessionProbeLogEntry {
+  readonly atMs: number
+  readonly trigger: 'auto' | 'manual'
+  readonly status: 'success' | 'error' | 'aborted'
+  readonly cacheReadTokens: number | null
+  readonly costUsd: number | null
+  readonly error: string | null
+}
+
 export interface SessionCachelineView {
   readonly sessionId: string
   readonly provider: string | null
@@ -53,6 +63,10 @@ export interface SessionCachelineView {
   readonly latestBreakpoints: readonly ExplicitBreakpoint[]
   readonly lastProbeError: string | null
   readonly lastProbeAtMs: number | null
+  /** Up to eight in-memory probe results, most recently settled first. */
+  readonly recentProbes: readonly SessionProbeLogEntry[]
+  readonly lastTurnAtMs: number | null
+  readonly latestUsage: TokenUsage | null
 }
 
 export interface CachelinePolicyView {
@@ -96,8 +110,20 @@ export interface FocusHeartbeatResponse {
   readonly revision: number
 }
 
+/** The range of millisecond timestamps representable by a JavaScript Date. */
+export function isRenderableTimestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 8.64e15
+}
+
 export type CachelineActionPayload =
-  | { readonly type: 'set-overtime-lock'; readonly sessionId: string; readonly enabled: boolean; readonly expiresAtMs?: number }
+  | {
+      readonly type: 'set-overtime-lock'
+      readonly sessionId: string
+      readonly enabled: boolean
+      /** The host computes the deadline from this duration at commit. */
+      readonly durationMs?: number
+      readonly expiresAtMs?: number
+    }
   | { readonly type: 'set-mode'; readonly mode: PromptMode }
   | { readonly type: 'set-preserve-suffix'; readonly preserveSuffixPrecedence: boolean }
   | {

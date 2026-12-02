@@ -46,9 +46,10 @@ function isAction(value: unknown): value is CachelineActionPayload {
   const { type, ...fields } = value
   switch (type) {
     case 'set-overtime-lock':
-      return hasOnlyFields(fields, 'sessionId', 'enabled', 'expiresAtMs')
+      return hasOnlyFields(fields, 'sessionId', 'enabled', 'durationMs', 'expiresAtMs')
         && isNonEmptyString(fields.sessionId)
         && typeof fields.enabled === 'boolean'
+        && (fields.durationMs === undefined || isNonNegativeNumber(fields.durationMs))
         && (fields.expiresAtMs === undefined || isNonNegativeNumber(fields.expiresAtMs))
     case 'set-mode':
       return hasOnlyFields(fields, 'mode')

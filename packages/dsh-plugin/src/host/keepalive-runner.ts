@@ -24,16 +24,21 @@ interface ReplaySnapshot {
   readonly request: CapturedReplayRequest
   readonly profile: ProviderProfile
   readonly generation: number
+  readonly sessionIncarnation: number
 }
 
 interface ProbeExecutionResult extends ProbeResult {
-  readonly error?: string
+  readonly error?: ProbeErrorMessage
 }
 
-export interface ProbeSettledEvent extends ProbeExecutionResult {
+interface ProbeIdentity {
   readonly sessionId: string
-  readonly profile: ProviderProfile
+  readonly sessionIncarnation: number
   readonly generation: number
+}
+
+export interface ProbeSettledEvent extends ProbeExecutionResult, ProbeIdentity {
+  readonly profile: ProviderProfile
   readonly manual: boolean
   readonly startedAtMs: number
   readonly settledAtMs: number
@@ -51,7 +56,7 @@ export interface KeepaliveRunnerOptions {
   readonly coordinator: KeepaliveCoordinator
   readonly getReplaySnapshot: (sessionId: string) => ReplaySnapshot | undefined
   readonly onProbeSettled: (event: ProbeSettledEvent) => void
-  readonly onProbeStarted?: () => void
+  readonly onProbeStarted?: (probe: ProbeIdentity) => void
   readonly now?: () => number
   readonly tickIntervalMs?: number
   readonly probeTimeoutMs?: number
@@ -61,21 +66,46 @@ export interface KeepaliveRunnerOptions {
 }
 
 const DEFAULT_ITERATOR_CLEANUP_TIMEOUT_MS = 500
+const PROBE_FAILED = 'Keepalive probe failed'
+const PROBE_TIMED_OUT = 'Keepalive probe timed out'
+const PROBE_ABORTED = 'Keepalive probe aborted'
+const NO_FINISH_CHUNK = 'Keepalive stream ended without a finish chunk'
+const NETWORK_FAILURE = 'Keepalive probe failed (network error)'
+const NETWORK_ERROR_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND'])
 
-function describeError(error: unknown): string {
-  if (error instanceof Error) return error.message
-  if (typeof error === 'string') return error
-  if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') {
-    return error.message
-  }
-  return 'Keepalive probe failed'
+type ProbeErrorMessage = typeof PROBE_FAILED | typeof PROBE_TIMED_OUT | typeof PROBE_ABORTED
+  | typeof NO_FINISH_CHUNK | typeof NETWORK_FAILURE | `Keepalive probe failed (HTTP ${number})`
+
+function isHttpErrorStatus(status: unknown): status is number {
+  return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599
 }
 
-function classifyFinishReason(reason: DshFinishReason): { status: 'success' | 'error' | 'aborted'; error?: string } {
+/** Adapter failures can contain request text. Inspect them only to select a public message. */
+export function describeProbeError(error: unknown, aborted = false): ProbeErrorMessage {
+  try {
+    const failure = typeof error === 'object' && error !== null ? error as Record<string, unknown> : undefined
+    const message = typeof error === 'string' ? error : failure?.message
+    if (failure?.name === 'TimeoutError' || (typeof message === 'string' && /\b(?:TimeoutError|timed out)\b/i.test(message))) {
+      return PROBE_TIMED_OUT
+    }
+    if (aborted || failure?.name === 'AbortError' || (typeof message === 'string' && /\b(?:AbortError|aborted|disposed)\b/i.test(message))) {
+      return PROBE_ABORTED
+    }
+    const status = [failure?.status, failure?.statusCode].find(isHttpErrorStatus)
+    if (status !== undefined) return `Keepalive probe failed (HTTP ${status})`
+    const code = failure?.code
+    if (typeof code === 'string' && NETWORK_ERROR_CODES.has(code)) return NETWORK_FAILURE
+  } catch {
+    // An unexpected error shape still gets a fixed message.
+  }
+  return aborted ? PROBE_ABORTED : PROBE_FAILED
+}
+
+function classifyFinishReason(reason: DshFinishReason): Pick<ProbeExecutionResult, 'status' | 'error'> {
   if (reason.kind === 'error' || reason.kind === 'aborted') {
     return {
       status: reason.kind,
-      error: describeError(reason.failure ?? `Keepalive probe ${reason.kind}`),
+      error: describeProbeError(reason.failure, reason.kind === 'aborted'),
     }
   }
   return { status: 'success' }
@@ -107,11 +137,10 @@ function nextWithAbort<T>(
 }
 
 async function closeIteratorBounded(iterator: AsyncIterator<DshStreamChunk>, timeoutMs: number): Promise<void> {
-  if (typeof iterator.return !== 'function') return
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     await Promise.race([
-      Promise.resolve().then(() => iterator.return!()).catch(() => {}),
+      Promise.resolve().then(() => iterator.return?.()).catch(() => {}),
       new Promise<void>((resolve) => {
         timer = setTimeout(resolve, timeoutMs)
         ;(timer as typeof timer & { unref?: () => void }).unref?.()
@@ -152,7 +181,7 @@ export class KeepaliveRunner {
     if (this.disposeController.signal.aborted) return
     for (const { sessionId } of this.options.coordinator.selectDueSessions(this.now())) {
       void this.launchProbe(sessionId, false).catch(error => {
-        this.options.logger?.warn('Could not run a keepalive probe', error)
+        this.options.logger?.warn('Could not run a keepalive probe', describeProbeError(error))
       })
     }
   }
@@ -220,9 +249,11 @@ export class KeepaliveRunner {
 
         const startedAtMs = this.now()
         const latestSnapshot = getReplaySnapshot(sessionId)
-        if (!latestSnapshot || latestSnapshot.generation !== snapshot.generation) {
+        if (!latestSnapshot || latestSnapshot.generation !== snapshot.generation
+          || latestSnapshot.sessionIncarnation !== snapshot.sessionIncarnation) {
           return { status: 'skipped', reason: 'stale-snapshot' }
         }
+        const { request, profile: admittedProfile, generation, sessionIncarnation } = latestSnapshot
 
         // Maintenance has claimed the idle agent. Reserve a coordinator ticket now
         // so both automatic and manual probes enforce circuit, spend, and concurrency limits.
@@ -243,18 +274,18 @@ export class KeepaliveRunner {
           if (!ticket) return { status: 'skipped', reason: 'not-eligible' }
         }
 
-        let result: ProbeExecutionResult = { status: 'error' }
+        let result: ProbeExecutionResult = { status: 'error', error: PROBE_FAILED }
         let event: ProbeSettledEvent
+        const identity = { sessionId, sessionIncarnation, generation }
         try {
-          this.options.onProbeStarted?.()
-          result = await this.streamProbe(latestSnapshot, maintenanceSignal, callerSignal)
+          this.options.onProbeStarted?.(identity)
+          result = await this.streamProbe(request, admittedProfile, maintenanceSignal, callerSignal)
         } finally {
           const settledAtMs = this.now()
           event = {
             ...result,
-            sessionId,
-            profile: latestSnapshot.profile,
-            generation: latestSnapshot.generation,
+            ...identity,
+            profile: admittedProfile,
             manual,
             startedAtMs,
             settledAtMs,
@@ -278,7 +309,8 @@ export class KeepaliveRunner {
   }
 
   private async streamProbe(
-    snapshot: ReplaySnapshot,
+    request: CapturedReplayRequest,
+    profile: ProviderProfile,
     maintenanceSignal: AbortSignal,
     callerSignal?: AbortSignal,
   ): Promise<ProbeExecutionResult> {
@@ -298,7 +330,6 @@ export class KeepaliveRunner {
 
     try {
       signal.throwIfAborted()
-      const { request, profile } = snapshot
       const { provider, model, reasoningEffort, messages, system, tools, toolHistory, temperature, stop, sessionId } = request
       const appendedUser: DshRequestUserInput = {
         role: 'user',
@@ -339,14 +370,14 @@ export class KeepaliveRunner {
       }
 
       signal.throwIfAborted()
-      if (!finish) return { status: 'error', usage, error: 'Keepalive stream ended without a finish chunk' }
-      const classified = classifyFinishReason(finish.reason)
-      return classified.error ? { status: classified.status, usage, error: classified.error } : { status: classified.status, usage }
+      if (!finish) return { status: 'error', usage, error: NO_FINISH_CHUNK }
+      return { ...classifyFinishReason(finish.reason), usage }
     } catch (error) {
+      const message = describeProbeError(signal.aborted ? signal.reason : error, signal.aborted)
       return {
-        status: signal.aborted ? 'aborted' : 'error',
+        status: signal.aborted || message === PROBE_ABORTED ? 'aborted' : 'error',
         usage,
-        error: describeError(signal.aborted ? signal.reason : error),
+        error: message,
       }
     } finally {
       clearTimeout(timeout)

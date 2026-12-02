@@ -12,7 +12,12 @@ export interface Formatter {
   readonly localeTag: string
   usd(amount: number): string
   integer(value: number): string
-  percent(ratio: number): string
+  /** Percent digits without `%`; `minDigits` decimals, never 0 or 100 for a partial value. */
+  percent(ratio: number, minDigits?: number): string
+  /** A duration in the largest whole unit (seconds, minutes, hours), e.g. "5 分钟" / "1.5 h". */
+  duration(ms: number): string
+  /** `+$1.65` / `−$0.07` from the amount's own sign; zero carries no sign. */
+  signedUsd(amount: number): string
   tokens(count: number): string
   bytes(count: number): string
   countdown(ms: number): string
@@ -47,15 +52,23 @@ function separator(t: Translate, key: string, fallback: string): string {
 export function createFormatter(t: Translate): Formatter {
   const localeTag = resolveLocaleTag(t)
   const integerFormat = new Intl.NumberFormat(localeTag, { maximumFractionDigits: 0 })
+  const unitFormat = new Intl.NumberFormat(localeTag, { maximumFractionDigits: 1 })
   const plurals = new Intl.PluralRules(localeTag)
-  const timeFormat = new Intl.DateTimeFormat(localeTag, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  // 24-hour in every language, so the log's time column never wraps on an AM/PM suffix.
+  const timeFormat = new Intl.DateTimeFormat(localeTag, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
   const listSeparator = separator(t, 'meta.listSeparator', ', ')
   const clauseSeparator = separator(t, 'meta.clauseSeparator', ', ')
+  const usd = (amount: number): string => formatUsd(amount, localeTag)
   return {
     localeTag,
-    usd: (amount) => formatUsd(amount, localeTag),
+    usd,
     integer: (value) => (Number.isFinite(value) ? integerFormat.format(value) : '—'),
     percent: formatPercent,
+    duration(ms) {
+      const [unit, size]: readonly [string, number] = ms >= 3_600_000 ? ['h', 3_600_000] : ms >= 60_000 ? ['m', 60_000] : ['s', 1_000]
+      return t(`meta.dur.${unit}`, { n: unitFormat.format(Math.round((ms / size) * 10) / 10) })
+    },
+    signedUsd: (amount) => (amount === 0 ? usd(0) : (amount < 0 ? '−' : '+') + usd(Math.abs(amount))),
     tokens: formatTokens,
     bytes: formatBytes,
     countdown: formatCountdown,

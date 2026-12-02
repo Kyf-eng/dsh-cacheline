@@ -3,7 +3,9 @@ import {
   CachelineLedger,
   compilePrompt,
   computeProviderHitRate,
+  computeTokenCostUsd,
   DEFAULT_KEEPALIVE_CONFIG,
+  DEFAULT_PROTECTED_SUFFIX_ANCHORS,
   detectToolSchemaDrift,
   diffTurnSnapshots,
   KeepaliveCoordinator,
@@ -30,11 +32,14 @@ import type {
   CachelineStateSnapshot,
   FocusHeartbeatPayload,
   FocusHeartbeatResponse,
+  SessionProbeLogEntry,
   SessionSectionView,
 } from '../shared/protocol.js'
+import { isRenderableTimestamp } from '../shared/protocol.js'
 import { CACHELINE_KEEPALIVE_PURPOSE } from '../shared/routes.js'
 import {
-  approvalFields, isApprovalRequest, isOptionalSourcePlugin, normalizeApprovalFields, prepareApproval, prepareApprovalUndo,
+  approvalFields, INVALID_APPROVAL_UNDO, isApprovalRequest, isOptionalSourcePlugin, MAX_APPROVAL_UNDOS,
+  normalizeApprovalFields, prepareApproval, prepareApprovalUndo,
   type ApprovalUndoRecord,
 } from './approvals.js'
 import type {
@@ -53,7 +58,7 @@ import type {
   DshStorageService,
   DshStreamChunk,
 } from './dsh-types.js'
-import { KeepaliveRunner } from './keepalive-runner.js'
+import { describeProbeError, KeepaliveRunner } from './keepalive-runner.js'
 import type { CapturedReplayRequest, ProbeSettledEvent } from './keepalive-runner.js'
 import { CachelineStorage, isValidProviderOverride } from './storage.js'
 import type { PersistedCachelineState } from './storage.js'
@@ -108,13 +113,16 @@ interface CapturedTurn {
 }
 
 interface SessionState {
+  readonly incarnation: number
   generation: number
   isGenerating: boolean
   assembly?: PromptAssembly
   liveSections?: readonly CompiledSection[]
   turn?: CapturedTurn
+  admittedProbeGeneration?: number
   lastProbeAtMs?: number
   lastProbeError?: string
+  recentProbes?: SessionProbeLogEntry[]
 }
 
 function rememberBounded<T>(entries: Map<string, T>, key: string, value: T, limit: number): void {
@@ -152,6 +160,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonNegativeNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function sanitizeUsage(usage: TokenUsage | undefined): TokenUsage | null {
+  if (!usage) return null
+  const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, reasoningTokens } = usage
+  if (!isNonNegativeNumber(inputTokens) || !isNonNegativeNumber(outputTokens)) return null
+  return {
+    inputTokens,
+    outputTokens,
+    ...(isNonNegativeNumber(cacheReadTokens) ? { cacheReadTokens } : {}),
+    ...(isNonNegativeNumber(cacheWriteTokens) ? { cacheWriteTokens } : {}),
+    ...(isNonNegativeNumber(totalTokens) ? { totalTokens } : {}),
+    ...(isNonNegativeNumber(reasoningTokens) ? { reasoningTokens } : {}),
+  }
+}
+
+function probeCostUsd({ profile, usage }: ProbeSettledEvent): number | null {
+  const { verified, pricing, family } = profile
+  if (!verified || pricing == null || usage === undefined) return null
+
+  // Match the ledger's completeness check for reported probe spend.
+  const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = usage
+  const requiresWriteBucket = pricing.cacheWriteRate > 0 && family !== 'openai'
+  if (![inputTokens, outputTokens, cacheReadTokens].every(isNonNegativeNumber)
+    || (requiresWriteBucket && !isNonNegativeNumber(cacheWriteTokens))) return null
+
+  const costUsd = computeTokenCostUsd(usage, pricing)
+  return isNonNegativeNumber(costUsd) ? costUsd : null
 }
 
 function requireNonEmptyString(value: unknown, field: string): asserts value is string {
@@ -211,6 +247,8 @@ export class CachelineHostRuntime {
   private readonly hostInstanceId = crypto.randomUUID()
   private stateRevision = 1
   private policyRevision = 1
+  private modeEpoch = 0
+  private nextSessionIncarnation = 0
   private readonly approvalUndos = new Map<string, ApprovalUndoRecord>()
   private readonly focusOwnerGenerations = new Map<string, number>()
   private mutations: Promise<void> = Promise.resolve()
@@ -236,10 +274,21 @@ export class CachelineHostRuntime {
       coordinator: this.coordinator,
       getReplaySnapshot: sessionId => {
         const session = this.sessions.get(sessionId)
-        return session?.turn?.generation === session?.generation ? session?.turn : undefined
+        const turn = session?.turn
+        if (!session || !turn || turn.generation !== session.generation) return undefined
+        return {
+          request: turn.request,
+          profile: structuredClone(turn.profile),
+          generation: turn.generation,
+          sessionIncarnation: session.incarnation,
+        }
       },
       onProbeSettled: event => this.recordProbe(event),
-      onProbeStarted: () => this.notify(),
+      onProbeStarted: ({ sessionId, sessionIncarnation, generation }) => {
+        const session = this.sessions.get(sessionId)
+        if (session?.incarnation === sessionIncarnation) session.admittedProbeGeneration = generation
+        this.notify()
+      },
       now: this.now,
       logger: options.logger,
     })
@@ -391,9 +440,10 @@ export class CachelineHostRuntime {
     const marker = { sessionId, generation, capturedAtMs }
     const { provider, model, reasoningEffort, messages, system, tools, toolHistory, temperature, stop } = options
     const previous = session.turn
-    let turn: CapturedTurn
+    let capture: { turn: CapturedTurn; admittedProfile: ProviderProfile }
     try {
       const profile = resolveProviderProfile(provider, model, this.policy.providerOverrides)
+      const admittedProfile = structuredClone(profile)
       const request: CapturedReplayRequest = structuredClone({
         provider, model, reasoningEffort, messages, system, tools, toolHistory, temperature, stop, sessionId,
       })
@@ -443,10 +493,10 @@ export class CachelineHostRuntime {
         messages: snapshotMessages,
       })
       const blame = previous
-        ? diffTurnSnapshots(previous.latestTurnSnapshot, latestTurnSnapshot, { pricing: profile.verified && profile.pricing ? profile.pricing : undefined })
+        ? diffTurnSnapshots(previous.latestTurnSnapshot, latestTurnSnapshot, { pricing: admittedProfile.verified ? admittedProfile.pricing ?? undefined : undefined })
         : null
       const toolDrift = previous ? detectToolSchemaDrift(previous.request.tools ?? [], tools ?? []) : null
-      turn = {
+      const turn: CapturedTurn = {
         request,
         profile,
         generation,
@@ -457,7 +507,7 @@ export class CachelineHostRuntime {
         sections: compiled.sections,
         breakpoints: planExplicitBreakpoints(compiled, profile),
       }
-      this.coordinator.recordTurnSnapshot(marker, profile)
+      this.coordinator.recordTurnSnapshot(marker, admittedProfile)
       if (blame) {
         this.ledger.recordBlame(blame)
         this.stagedLedger?.recordBlame(blame)
@@ -465,6 +515,7 @@ export class CachelineHostRuntime {
       }
       session.liveSections = compiled.sections
       session.turn = turn
+      capture = { turn, admittedProfile }
       this.hasLocalMutations = true
       this.notify()
     } catch (error) {
@@ -473,6 +524,7 @@ export class CachelineHostRuntime {
     }
 
     const runtime = this
+    const { turn, admittedProfile } = capture
     let resolveDone!: () => void
     const streamDone = new Promise<void>((resolve) => { resolveDone = resolve })
     runtime.activeStreams.add(streamDone)
@@ -485,11 +537,11 @@ export class CachelineHostRuntime {
           yield chunk
         }
       } finally {
-        const entry = { sessionId, usage, profile: turn.profile }
+        const entry = { sessionId, usage, profile: admittedProfile }
         runtime.ledger.recordTurn(entry)
         runtime.stagedLedger?.recordTurn(entry)
         if (runtime.sessions.get(sessionId) === session && session.generation === generation) {
-          if (usage) runtime.coordinator.recordTurnSnapshot({ ...marker, usage }, turn.profile)
+          if (usage) runtime.coordinator.recordTurnSnapshot({ ...marker, usage }, admittedProfile)
           const providerHitRate = computeProviderHitRate(usage)
           turn.latestTurnSnapshot = { ...turn.latestTurnSnapshot, usage, providerHitRate }
           if (turn.blame) turn.blame = { ...turn.blame, providerHitRate }
@@ -600,10 +652,12 @@ export class CachelineHostRuntime {
         await this.storageRestore
         this.assertActionActive(signal)
         requireNonEmptyString(payload.sessionId, 'sessionId')
-        const outcome = await this.runner.triggerManual(payload.sessionId, signal)
+        const outcome = await this.runner.triggerManual(payload.sessionId, signal).catch(error => {
+          throw new Error(describeProbeError(error))
+        })
         if (outcome.status === 'skipped') throw new Error(`Keepalive skipped (${outcome.reason})`)
         await this.storage.flush()
-        if (outcome.status !== 'success') throw new Error(outcome.error ?? `Keepalive ${outcome.status}`)
+        if (outcome.status !== 'success') throw new Error(outcome.error ?? describeProbeError(undefined, outcome.status === 'aborted'))
         return { ok: true, message: 'Keepalive probe completed', state: this.getSnapshot() }
       }
       return await this.enqueueMutation(async () => {
@@ -631,14 +685,22 @@ export class CachelineHostRuntime {
 
     switch (payload.type) {
       case 'set-overtime-lock': {
-        const { sessionId, enabled, expiresAtMs } = payload
+        const { sessionId, enabled, durationMs, expiresAtMs } = payload
         requireNonEmptyString(sessionId, 'sessionId')
         if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean')
+        if (durationMs !== undefined && !isNonNegativeNumber(durationMs)) {
+          throw new TypeError('durationMs must be finite and non-negative')
+        }
         if (expiresAtMs !== undefined && !isNonNegativeNumber(expiresAtMs)) {
           throw new TypeError('expiresAtMs must be finite and non-negative')
         }
         if (enabled && !this.isKnownSession(sessionId)) throw new Error(`Unknown session: ${sessionId}`)
-        const lock = { enabled, expiresAtMs }
+        const computedExpiresAtMs = enabled && durationMs !== undefined ? Math.round(this.now() + durationMs) : expiresAtMs
+        if (enabled && durationMs !== undefined
+          && (!isRenderableTimestamp(computedExpiresAtMs) || computedExpiresAtMs < 0)) {
+          throw new RangeError('durationMs produces an invalid lock expiry')
+        }
+        const lock = { enabled, expiresAtMs: computedExpiresAtMs }
         const locks = new Map(keepalive.locks.map(entry => [entry.sessionId, entry]))
         if (enabled) locks.set(sessionId, { sessionId, lock })
         else locks.delete(sessionId)
@@ -670,13 +732,14 @@ export class CachelineHostRuntime {
       case 'approve-dynamic-section': {
         if (!isApprovalRequest(payload)) throw new TypeError('Invalid dynamic section approval')
         const { sectionName, sessionId } = payload
-        const sessions = sessionId === undefined ? [...this.sessions.values()] : [this.sessions.get(sessionId)]
-        const candidates = sessions.flatMap(session => session?.liveSections?.filter(section => section.name === sectionName) ?? [])
-        const approved = prepareApproval(policy, payload, candidates)
+        const candidates = sessionId === undefined
+          ? [...this.sessions.keys()].flatMap(id => this.getLiveSectionCandidates(id, sectionName))
+          : this.getLiveSectionCandidates(sessionId, sectionName)
+        const approved = prepareApproval(policy, payload, candidates, this.modeEpoch)
         policy = approved.policy
         const token = crypto.randomUUID()
         undoToken = token
-        apply = () => rememberBounded(this.approvalUndos, token, approved.record, 64)
+        apply = () => rememberBounded(this.approvalUndos, token, approved.record, MAX_APPROVAL_UNDOS)
         break
       }
       case 'revoke-dynamic-section': {
@@ -690,10 +753,10 @@ export class CachelineHostRuntime {
       }
       case 'undo-approval': {
         const record = this.approvalUndos.get(payload.undoToken)
-        const undone = record && prepareApprovalUndo(policy, record)
+        const undone = record && prepareApprovalUndo(policy, record, this.modeEpoch)
         if (!undone) {
           this.approvalUndos.delete(payload.undoToken)
-          throw new Error('Undo token is no longer valid')
+          throw new Error(INVALID_APPROVAL_UNDO)
         }
         policy = undone.policy
         message = undone.message
@@ -717,12 +780,13 @@ export class CachelineHostRuntime {
         const providerOverrides = structuredClone(overrides)
         policy = { ...policy, providerOverrides }
         apply = () => {
-          for (const [id, { turn }] of this.sessions) {
+          for (const [id, { turn, admittedProbeGeneration }] of this.sessions) {
             if (!turn) continue
             const profile = resolveProviderProfile(turn.profile.provider, turn.profile.model, providerOverrides)
             turn.profile = profile
             turn.breakpoints = planExplicitBreakpoints(turn.compiledForBreakpoints, profile)
-            this.coordinator.updateSessionProfile(id, profile)
+            // Keep the coordinator on the admitted rates until this probe settles.
+            if (admittedProbeGeneration !== turn.generation) this.coordinator.updateSessionProfile(id, profile)
           }
         }
         break
@@ -752,6 +816,7 @@ export class CachelineHostRuntime {
     try {
       await this.storage.save({ version: 1, policy, keepalive, ledger }, () => {
         if (this.policy !== policy) this.policyRevision++
+        if (payload.type === 'set-mode' || policy.mode !== this.policy.mode) this.modeEpoch++
         this.policy = policy
         apply?.()
         this.stagedLedger = undefined
@@ -762,6 +827,19 @@ export class CachelineHostRuntime {
       this.stagedLedger = undefined
     }
     return { ok: true, ...(undoToken && { undoToken }), ...(message && { message }), state: this.getSnapshot() }
+  }
+
+  /** Read the newest assembly or capture, including sections not yet visible in a turn snapshot. */
+  getLiveSectionCandidates(sessionId: string, sectionName: string): readonly SessionSectionView[] {
+    const sections = this.sessions.get(sessionId)?.liveSections ?? []
+    const suffixStart = this.policy.preserveSuffixPrecedence
+      ? sections.findIndex(section => DEFAULT_PROTECTED_SUFFIX_ANCHORS.includes(section.name)) : -1
+    return sections.flatMap((section, index) => {
+      if (section.name !== sectionName) return []
+      const view = sectionView(section)
+      // The compiler can label an approved section dynamic while keeping it behind a suffix anchor.
+      return [suffixStart !== -1 && index >= suffixStart ? { ...view, zone: 'protected-suffix' } : view]
+    })
   }
 
   /** Returns all tracked sessions, focused first, or only the matching session for a supplied ID. */
@@ -800,6 +878,9 @@ export class CachelineHostRuntime {
           latestBreakpoints: turn?.breakpoints ?? [],
           lastProbeAtMs: session.lastProbeAtMs ?? null,
           lastProbeError: session.lastProbeError ?? null,
+          recentProbes: session.recentProbes ?? [],
+          lastTurnAtMs: turn?.latestTurnSnapshot.capturedAtMs ?? null,
+          latestUsage: sanitizeUsage(turn?.latestTurnSnapshot.usage),
         }
       }),
       focusedSessionId,
@@ -849,7 +930,7 @@ export class CachelineHostRuntime {
   private getSession(sessionId: string): SessionState {
     let session = this.sessions.get(sessionId)
     if (!session) {
-      session = { generation: 0, isGenerating: false }
+      session = { incarnation: ++this.nextSessionIncarnation, generation: 0, isGenerating: false }
       this.sessions.set(sessionId, session)
     }
     return session
@@ -863,13 +944,29 @@ export class CachelineHostRuntime {
   }
 
   private recordProbe(event: ProbeSettledEvent): void {
-    const { sessionId, generation, profile, usage, error, settledAtMs } = event
+    const { sessionId, sessionIncarnation, generation, profile, usage, error, settledAtMs, manual, status } = event
     this.ledger.recordProbe({ sessionId, profile, usage })
     this.stagedLedger?.recordProbe({ sessionId, profile, usage })
     const session = this.sessions.get(sessionId)
-    if (session?.generation === generation) {
-      session.lastProbeAtMs = settledAtMs
-      session.lastProbeError = error
+    if (session?.incarnation === sessionIncarnation) {
+      if (session.admittedProbeGeneration === generation) {
+        session.admittedProbeGeneration = undefined
+        if (session.turn?.generation === generation) this.coordinator.updateSessionProfile(sessionId, session.turn.profile)
+      }
+      const cacheReadTokens = usage?.cacheReadTokens
+      const entry: SessionProbeLogEntry = {
+        atMs: settledAtMs,
+        trigger: manual ? 'manual' : 'auto',
+        status,
+        cacheReadTokens: isNonNegativeNumber(cacheReadTokens) ? cacheReadTokens : null,
+        costUsd: probeCostUsd(event),
+        error: error ?? null,
+      }
+      session.recentProbes = [entry, ...(session.recentProbes ?? [])].slice(0, 8)
+      if (session.generation === generation) {
+        session.lastProbeAtMs = settledAtMs
+        session.lastProbeError = error
+      }
     }
     this.hasLocalMutations = true
     this.scheduleSave()

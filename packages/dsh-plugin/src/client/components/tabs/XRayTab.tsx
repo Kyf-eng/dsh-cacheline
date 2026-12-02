@@ -1,85 +1,76 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import type {
-  BlameReport,
-  PromptMode,
-  PromptZone,
-  SectionRiskLevel,
-  ToolSchemaDrift,
-  XRaySegment,
-} from '@dsh-cacheline/core'
+/** @jsxRuntime classic */
+/** @jsx h */
+/** @jsxFrag Fragment */
+import { Fragment, h } from '../jsx.js'
+import { useEffect, useId, useMemo, useState, type MouseEvent, type ReactNode } from 'react'
+import type { DynamicSectionApproval, PromptMode } from '@dsh-cacheline/core'
 import {
   Button,
+  IconCheckOutlineRegular,
   IconCloseOutlineRegular,
   IconWarningTriangleOutlineRegular,
-  SegmentedControl,
-  StateDot,
-  Switch,
+  Modal,
   Tag,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { CachelinePolicyView, SessionCachelineView, SessionSectionView } from '../../../shared/protocol.js'
 import type { Formatter } from '../../format.js'
 import type { CachelineSessionActions } from '../../inject.js'
-import { actionKeyOf } from '../../optimistic.js'
+import { actionKeyOf, sectionActionKey } from '../../optimistic.js'
 import {
+  approveTier,
+  buildSegmentRows,
   canApproveSection,
-  describeApprovedRules,
-  findCulpritSegmentIndex,
+  deriveCompareNotice,
+  deriveLocalMatch,
+  deriveProviderHit,
+  findApprovalRule,
   findLiveSection,
-  sameContributor,
+  isCompileOn,
+  isSectionImmovable,
+  type ApproveTier,
+  type CompareNotice,
+  type RowApproval,
+  type SegmentRow,
+  type StripCell,
 } from '../../selectors.js'
-import type { LastApprovalInfo, SectionSelection } from '../../ui-store.js'
+import type { ActiveMode, LastApprovalInfo, SectionSelection } from '../../ui-store.js'
+import { busyIcon, Empty, LabeledSwitch, riskTone, Seg, useFocusTarget, type FocusRequest, type FocusTarget } from '../ui.js'
 import { XRayBar } from '../XRayBar.js'
 import css from '../XRayDrawer.module.css'
 
 const MODES: readonly PromptMode[] = ['observe-only', 'safe-context-only', 'with-approved-overrides']
-const ZONES: readonly PromptZone[] = ['static-prefix', 'dynamic', 'protected-suffix']
 
-export type XRayFocusTarget = 'pinned' | 'culprit' | 'notice' | 'approval' | 'approved'
-
-/** One-shot request to move keyboard focus after a view change (drill-in, locate, approve). */
-export interface XRayFocusRequest {
-  readonly nonce: number
-  readonly target: XRayFocusTarget
+const CHIP_TONE: Readonly<Record<Exclude<RowApproval, 'none'>, 'info' | 'warning' | 'quiet'>> = {
+  moved: 'info',
+  last: 'info',
+  next: 'info',
+  stuck: 'warning',
+  review: 'warning',
+  inactive: 'quiet',
 }
 
-export function riskTone(level: SectionRiskLevel | undefined): 'success' | 'warning' | 'danger' | 'neutral' {
-  if (level === 'high') return 'danger'
-  if (level === 'medium') return 'warning'
-  if (level === 'low') return 'success'
-  return 'neutral'
-}
+// Shared (immutable) notice icons, and the status swatch.
+const CHECK = <IconCheckOutlineRegular size={14} aria-hidden="true" />
+const WARN = <IconWarningTriangleOutlineRegular size={14} aria-hidden="true" />
+const swatch = (status: string) => <i className={css.sw} data-s={status} aria-hidden="true" />
 
-/** Busy affordance for rc.5 `Button`, which has no `loading` prop. */
-export function busyIcon(busy: boolean) {
-  return busy ? <StateDot state="ongoing" size={12} /> : undefined
-}
-
-/** Focuses the returned ref's element when `request` targets it, then reports the request done. */
-export function useFocusTarget<T extends HTMLElement>(
-  target: XRayFocusTarget,
-  request: XRayFocusRequest | null,
-  onDone: () => void,
-) {
-  const ref = useRef<T>(null)
-  useEffect(() => {
-    if (request?.target !== target || ref.current === null) return
-    ref.current.focus()
-    onDone()
-  }, [request, target, onDone])
-  return ref
-}
+/** The host's English undo message when other approvals keep override mode on. */
+const UNDO_KEPT_RE = /override mode remains active/i
 
 export interface XRayTabProps {
+  /** Host instance of the snapshot `session` came from; reviews and pins never outlive it. */
+  readonly hostInstanceId: string | null
   readonly session: SessionCachelineView
   readonly policy: CachelinePolicyView
   readonly selection: SectionSelection | undefined
   /** Last approval of THIS session on the current host instance, if any. */
   readonly lastApproval: LastApprovalInfo | null
   readonly approvalNotice: string | null
+  readonly lastActiveMode: ActiveMode
   readonly pendingKeys: ReadonlySet<string>
-  readonly focusRequest: XRayFocusRequest | null
-  readonly requestFocus: (target: XRayFocusTarget) => void
+  readonly focusRequest: FocusRequest | null
+  readonly requestFocus: (target: FocusTarget) => void
   readonly onFocusDone: () => void
   readonly announce: (text: string) => void
   readonly actions: CachelineSessionActions
@@ -87,591 +78,578 @@ export interface XRayTabProps {
   readonly fmt: Formatter
 }
 
-function MetricTile(props: {
-  readonly metric: 'provider' | 'local'
-  readonly title: string
-  readonly value: string
-  readonly unreported: boolean
-  readonly caption: string
-}) {
-  return (
-    <div className={css.tile} data-metric={props.metric} role="group" aria-label={props.title}>
-      <span className={css.tileTitle}>{props.title}</span>
-      <span className={css.tileValue} data-unreported={props.unreported ? 'true' : undefined}>{props.value}</span>
-      <span className={css.tileCaption}>{props.caption}</span>
-    </div>
-  )
-}
-
-function ToolDriftAlert({ drift, t, fmt }: { readonly drift: ToolSchemaDrift; readonly t: Translate; readonly fmt: Formatter }) {
-  return (
-    <div className={css.banner} data-tone="warning" role="status">
-      <IconWarningTriangleOutlineRegular size={14} aria-hidden="true" />
-      <div className={css.bannerText}>
-        <strong>{t('xray.toolDriftTitle')}</strong>
-        {drift.added.length > 0 && <div>+ {t('xray.driftAdded', { names: fmt.list(drift.added) })}</div>}
-        {drift.removed.length > 0 && <div>− {t('xray.driftRemoved', { names: fmt.list(drift.removed) })}</div>}
-        {drift.changed.length > 0 && <div>~ {t('xray.driftChanged', { names: fmt.list(drift.changed) })}</div>}
-      </div>
-    </div>
-  )
-}
-
-type ApproveStep = 'idle' | 'risk' | 'mode' | 'submitting'
-
-/** Remount the approval flow per contributor, so a half-finished step never carries over. */
-const contributorKey = (section: SessionSectionView): string => JSON.stringify([section.name, section.sourcePlugin ?? null])
-
-interface ApproveControlsProps {
+/** An open risk review, bound to exactly what was reviewed: host, session, turn, section and risk. */
+interface Confirm {
+  readonly hostInstanceId: string | null
+  readonly sessionId: string
+  readonly generation: number | null
   readonly section: SessionSectionView
-  readonly policy: CachelinePolicyView
-  readonly pendingKeys: ReadonlySet<string>
-  readonly actions: CachelineSessionActions
-  readonly onApproved: () => void
-  readonly t: Translate
+  readonly needsReview: boolean
+  /** The rule being re-reviewed (its earlier level and reasons), if any. */
+  readonly previous: DynamicSectionApproval | null
+  readonly from: FocusTarget
 }
 
-/**
- * Approve → (high risk: explicit second confirmation) → (wrong mode: inline mode choice) → one atomic
- * request. Each step moves focus to its primary button; Cancel and failure return it to the trigger.
- */
-function ApproveControls({ section, policy, pendingKeys, actions, onApproved, t }: ApproveControlsProps) {
-  const [step, setStep] = useState<ApproveStep>('idle')
-  const rootRef = useRef<HTMLDivElement>(null)
-  const previousStep = useRef<ApproveStep>(step)
-  const mounted = useRef(true)
-  const promptId = useId()
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  useEffect(() => {
-    const previous = previousStep.current
-    previousStep.current = step
-    const root = rootRef.current
-    if (previous === step || root === null) return
-    const selector = step === 'idle' ? '[data-approve-trigger]' : step === 'submitting' ? '[data-approve-status]' : '[data-approve-primary]'
-    root.querySelector<HTMLElement>(selector)?.focus()
-  }, [step])
-
-  const eligibility = canApproveSection(section, policy)
-  const name = section.name
-  const busy = pendingKeys.has(actionKeyOf({ type: 'approve-dynamic-section', sectionName: name, sourcePlugin: section.sourcePlugin ?? null }))
-
-  const submit = async (switchMode: boolean): Promise<void> => {
-    setStep('submitting')
-    const result = await actions.approveSection(section, { switchMode })
-    if (!mounted.current) return
-    setStep('idle')
-    if (result.ok) onApproved()
-  }
-  const afterRisk = (): void => {
-    if (policy.mode === 'with-approved-overrides') void submit(false)
-    else setStep('mode')
-  }
-
-  let body
-  if (step === 'submitting') {
-    body = <p className={css.muted} role="status" tabIndex={-1} data-approve-status="">{t('xray.approving', { name })}</p>
-  } else if (step === 'risk') {
-    body = (
-      <div className={css.danger} role="group" aria-labelledby={promptId}>
-        <strong id={promptId}>{t('xray.highRiskWarning')}</strong>
-        <div className={css.row}>
-          <Button variant="primary" size="sm" data-approve-primary="" onClick={afterRisk}>{t('xray.highRiskConfirm')}</Button>
-          <Button variant="ghost" size="sm" onClick={() => setStep('idle')}>{t('xray.cancel')}</Button>
-        </div>
-      </div>
-    )
-  } else if (step === 'mode') {
-    body = (
-      <div className={css.confirm} role="group" aria-labelledby={promptId}>
-        <span id={promptId}>{t('xray.switchModePrompt', { name, mode: t(`xray.mode.${policy.mode}`) })}</span>
-        <div className={css.row}>
-          <Button variant="primary" size="sm" data-approve-primary="" onClick={() => void submit(true)}>{t('xray.approveAndSwitch')}</Button>
-          <Button variant="outline" size="sm" onClick={() => void submit(false)}>{t('xray.approveOnly')}</Button>
-          <Button variant="ghost" size="sm" onClick={() => setStep('idle')}>{t('xray.cancel')}</Button>
-        </div>
-      </div>
-    )
-  } else if (!eligibility.eligible) {
-    body = eligibility.reason === null || eligibility.reason === 'not-live'
-      ? null
-      : <p className={css.hint}>{t(`xray.blocked.${eligibility.reason}`)}</p>
-  } else {
-    body = (
-      <div className={css.row}>
-        {eligibility.needsReview && <Tag tone="warning">{t('xray.ruleNeedsReview')}</Tag>}
-        <Button
-          variant="outline"
-          size="sm"
-          data-approve-trigger=""
-          icon={busyIcon(busy)}
-          aria-busy={busy || undefined}
-          disabled={busy}
-          onClick={() => (eligibility.highRisk ? setStep('risk') : afterRisk())}
-        >
-          {t(eligibility.needsReview ? 'xray.reapproveMove' : 'xray.approveMove', { name })}
-        </Button>
-      </div>
-    )
-  }
-  return <div ref={rootRef} className={css.approve}>{body}</div>
-}
-
-interface CulpritCardProps {
-  readonly blame: BlameReport
-  readonly culpritIndex: number | null
-  readonly session: SessionCachelineView
-  readonly policy: CachelinePolicyView
-  readonly pendingKeys: ReadonlySet<string>
-  readonly focusRequest: XRayFocusRequest | null
-  readonly onFocusDone: () => void
-  readonly onApproved: () => void
-  readonly actions: CachelineSessionActions
-  readonly t: Translate
+function HitStat(props: {
+  readonly title: string
+  readonly tag: string
+  readonly ratio: number | null
+  readonly note: string
+  readonly foot: string
+  readonly tone?: 'mute'
   readonly fmt: Formatter
-}
-
-/**
- * Evidence for what broke the cache, rendered from `blame.culprit` itself. It stays correct when the
- * culprit was removed (its unchanged successor now starts at the first differing byte and must not
- * be blamed), and only offers an approval for a live, movable section with the same contributor.
- */
-function CulpritCard({ blame, culpritIndex, session, policy, pendingKeys, focusRequest, onFocusDone, onApproved, actions, t, fmt }: CulpritCardProps) {
-  const ref = useFocusTarget<HTMLElement>('culprit', focusRequest, onFocusDone)
-  const headingId = useId()
-  const culprit = blame.culprit!
-  const { attribution, previousAttribution } = culprit
-  const sectionName = attribution.kind === 'section' ? (attribution.sectionName ?? attribution.label) : null
-  const live = sectionName === null || culpritIndex === null ? null : findLiveSection(session, sectionName, attribution.sourcePlugin)
-  const byte = blame.firstDifferenceByte
-  const tailRemoved = byte !== null && byte >= blame.nextBytes
-  const presence = culpritIndex !== null
-    ? t('xray.culpritPresent')
-    : tailRemoved ? t('xray.culpritTailRemoved') : t('xray.culpritRemoved')
-
+}) {
+  const { ratio } = props
   return (
-    <section ref={ref} tabIndex={-1} className={css.panel} data-culprit-card="" aria-labelledby={headingId}>
-      <h4 id={headingId} className={css.panelTitle}>
-        <Tag tone="danger">{t('xray.culpritBadge')}</Tag>
-        <span className={css.code}>{attribution.label}</span>
-      </h4>
-      <p className={css.muted} data-culprit-presence={culpritIndex === null ? 'absent' : 'present'}>{presence}</p>
-      <dl className={css.facts}>
-        <dt>{t('xray.contributor')}</dt>
-        <dd>{t(`kind.${attribution.kind}`)} · <span className={css.code}>{attribution.sourcePlugin ?? attribution.sourceKind ?? attribution.label}</span></dd>
-        <dt>{t('xray.confidence')}</dt>
-        <dd>{t(`confidence.${attribution.confidence}`)}</dd>
-        <dt>{t('xray.risk')}</dt>
-        <dd>{attribution.risk ? <Tag tone={riskTone(attribution.risk)}>{t(`risk.${attribution.risk}`)}</Tag> : t('xray.unknownRisk')}</dd>
-        {byte !== null && (
-          <>
-            <dt>{t('xray.boundary')}</dt>
-            <dd>{t('xray.byteAt', { byte: fmt.integer(byte) })}</dd>
-          </>
-        )}
-        {previousAttribution !== undefined && (
-          <>
-            <dt>{t('xray.previously')}</dt>
-            <dd className={css.code}>{previousAttribution.label}</dd>
-          </>
-        )}
-      </dl>
-      {culprit.volatileVariables.length > 0 && (
-        <p className={css.muted}>{t('xray.volatileVars', { vars: fmt.list(culprit.volatileVariables) })}</p>
-      )}
-      <p className={css.muted}>
-        {fmt.labeled(t('xray.recommendation'), t(`xray.recommendation.${culprit.recommendation}`))}
-      </p>
-      {live !== null ? (
-        <ApproveControls key={contributorKey(live)} section={live} policy={policy} pendingKeys={pendingKeys} actions={actions} onApproved={onApproved} t={t} />
-      ) : sectionName !== null ? (
-        <p className={css.hint}>{t(culpritIndex === null ? 'xray.culpritNotApprovableRemoved' : 'xray.culpritNotApprovableNotLive')}</p>
-      ) : null}
-    </section>
-  )
-}
-
-interface InspectorProps {
-  readonly segment: XRaySegment
-  readonly isCulprit: boolean
-  readonly blame: BlameReport
-  readonly session: SessionCachelineView
-  readonly policy: CachelinePolicyView
-  readonly pendingKeys: ReadonlySet<string>
-  readonly onApproved: () => void
-  readonly actions: CachelineSessionActions
-  readonly t: Translate
-  readonly fmt: Formatter
-}
-
-function SegmentInspector({ segment, isCulprit, blame, session, policy, pendingKeys, onApproved, actions, t, fmt }: InspectorProps) {
-  const { attribution } = segment
-  const bytes = Math.max(0, segment.endByte - segment.startByte)
-  const share = blame.nextBytes > 0 ? bytes / blame.nextBytes : 0
-  const sectionName = attribution.kind === 'section' ? (attribution.sectionName ?? attribution.label) : null
-  const live = sectionName === null ? null : findLiveSection(session, sectionName, attribution.sourcePlugin)
-  const contributor = attribution.sourcePlugin ?? attribution.sourceKind ?? attribution.label
-
-  return (
-    <section className={css.panel} aria-label={t('xray.inspectorTitle')} data-inspector="">
-      <h4 className={css.panelTitle}>
-        <span className={css.code} data-inspected-label="">{attribution.label}</span>
-        <Tag tone="quiet">{t(`segment.${segment.status}`)}</Tag>
-        {isCulprit && <Tag tone="danger">{t('xray.culpritBadge')}</Tag>}
-      </h4>
-      <p className={css.muted}>
-        {fmt.clauses([
-          t('xray.byteRange', { start: fmt.integer(segment.startByte), end: fmt.integer(segment.endByte) }),
-          fmt.plural('xray.bytes', bytes, { count: fmt.integer(bytes) }),
-          t('xray.share', { percent: fmt.percent(share) }),
-          fmt.plural('xray.tokens', segment.estimatedTokens, { count: fmt.tokens(segment.estimatedTokens) }),
-        ])}
-      </p>
-      <dl className={css.facts}>
-        <dt>{t('xray.contributor')}</dt>
-        <dd>{t(`kind.${attribution.kind}`)} · <span className={css.code}>{contributor}</span></dd>
-        <dt>{t('xray.confidence')}</dt>
-        <dd>{t(`confidence.${attribution.confidence}`)}</dd>
-        <dt>{t('xray.risk')}</dt>
-        <dd>{attribution.risk ? <Tag tone={riskTone(attribution.risk)}>{t(`risk.${attribution.risk}`)}</Tag> : t('xray.unknownRisk')}</dd>
-      </dl>
-      {/* The culprit card already carries the culprit's approval; never offer it twice. */}
-      {live !== null && !isCulprit && (
-        <ApproveControls key={contributorKey(live)} section={live} policy={policy} pendingKeys={pendingKeys} actions={actions} onApproved={onApproved} t={t} />
-      )}
-    </section>
-  )
-}
-
-interface ApprovalBannerProps {
-  readonly last: LastApprovalInfo
-  readonly policy: CachelinePolicyView
-  readonly pendingKeys: ReadonlySet<string>
-  readonly focusRequest: XRayFocusRequest | null
-  readonly onFocusDone: () => void
-  readonly onUndone: () => void
-  readonly actions: CachelineSessionActions
-  readonly t: Translate
-  readonly fmt: Formatter
-}
-
-/** Honest about whether the approval applies: overrides only take effect in override mode. */
-function ApprovalBanner({ last, policy, pendingKeys, focusRequest, onFocusDone, onUndone, actions, t, fmt }: ApprovalBannerProps) {
-  const ref = useFocusTarget<HTMLDivElement>('approval', focusRequest, onFocusDone)
-  const active = policy.mode === 'with-approved-overrides'
-  const undoing = pendingKeys.has(actionKeyOf({ type: 'undo-approval', undoToken: last.undoToken }))
-  const switching = pendingKeys.has(actionKeyOf({ type: 'set-mode', mode: 'with-approved-overrides' }))
-  const undo = async (): Promise<void> => {
-    const result = await actions.undoApproval()
-    if (result.ok) onUndone()
-  }
-  return (
-    <div ref={ref} tabIndex={-1} className={css.banner} data-tone={active ? 'success' : 'warning'} role="status" data-approval-banner="">
-      <span className={css.bannerText}>
-        {fmt.clauses([
-          t('xray.approvedBar', { name: last.sectionName }),
-          t(active ? 'xray.approvedNextTurn' : 'xray.approvedInactive'),
-        ])}
+    <div className={css.stat}>
+      <div className={css.lab}>
+        <span>{props.title}</span>
+        <small>{props.tag}</small>
+      </div>
+      <span className={`${css.val} ${css.num}`} data-empty={ratio === null || undefined}>
+        {ratio === null ? '—' : <>{props.fmt.percent(ratio, 1)}<small>%</small></>}
       </span>
-      {!active && (
-        <Button
-          variant="outline"
-          size="sm"
-          icon={busyIcon(switching)}
-          aria-busy={switching || undefined}
-          disabled={switching}
-          onClick={() => void actions.setMode('with-approved-overrides')}
-        >
-          {t('xray.switchMode')}
-        </Button>
-      )}
-      <Button
-        variant="ghost"
-        size="sm"
-        icon={busyIcon(undoing)}
-        aria-busy={undoing || undefined}
-        disabled={undoing}
-        onClick={() => void undo()}
-      >
-        {t('xray.undo')}
-      </Button>
-      <button type="button" className={css.iconButton} aria-label={t('drawer.dismiss')} onClick={actions.dismissApproval}>
-        <IconCloseOutlineRegular size={14} aria-hidden="true" />
-      </button>
+      <div className={css.bar} data-tone={props.tone}>
+        <i style={{ width: `${(ratio ?? 0) * 100}%` }} />
+      </div>
+      <p className={css.note}>{props.note}</p>
+      <p className={css.foot}>{props.foot}</p>
     </div>
   )
 }
 
-function ApprovedRules({ session, policy, pendingKeys, focusRequest, onFocusDone, actions, t }: Pick<XRayTabProps,
-  'session' | 'policy' | 'pendingKeys' | 'focusRequest' | 'onFocusDone' | 'actions' | 't'>) {
-  const headingRef = useFocusTarget<HTMLHeadingElement>('approved', focusRequest, onFocusDone)
-  const headingId = useId()
-  const rules = useMemo(() => describeApprovedRules(policy, session), [policy, session])
-  const inactive = policy.mode !== 'with-approved-overrides'
+/** Provider-reported hit rate and the local byte comparison, side by side and never conflated. */
+function HitCards({ session, t, fmt }: Pick<XRayTabProps, 'session' | 't' | 'fmt'>) {
+  const provider = deriveProviderHit(session)
+  const local = deriveLocalMatch(session.latestBlame)
+  const overall = session.ledger.observedHitRate
+  const providerNote = provider.basis === 'this-turn'
+    ? t('xr.provNote', { read: fmt.integer(provider.readTokens!), total: fmt.integer(provider.totalTokens!) })
+    : provider.basis === 'earlier'
+      ? fmt.clauses([t('xr.provEarlier'), session.isGenerating && t('xr.provGen')])
+      : t(`xr.provWhy.${provider.why}`)
   return (
-    <section className={css.section} aria-labelledby={headingId}>
-      <h3 id={headingId} ref={headingRef} tabIndex={-1} className={css.sectionTitle}>{t('xray.approvedTitle')}</h3>
-      {rules.length === 0 ? (
-        <p className={css.hint}>{t('xray.approvedEmpty')}</p>
-      ) : (
-        <>
-          {inactive && <p className={css.hint}>{t('xray.rulesInactiveHint')}</p>}
-          <ul className={css.chips}>
-            {rules.map(({ rule, inactive: ruleInactive, needsReview }) => {
-              const pending = pendingKeys.has(actionKeyOf({ type: 'revoke-dynamic-section', sectionName: rule.sectionName, sourcePlugin: rule.sourcePlugin ?? null }))
-              return (
-                <li key={JSON.stringify([rule.sectionName, rule.sourcePlugin ?? null])} className={css.chip} data-rule={rule.sectionName}>
-                  <span className={css.code}>{rule.sectionName}</span>
-                  {rule.sourcePlugin != null && <span className={css.chipMeta}>{rule.sourcePlugin}</span>}
-                  <Tag tone={riskTone(rule.approvedRiskLevel)}>{t(`risk.${rule.approvedRiskLevel}`)}</Tag>
-                  {ruleInactive && <Tag tone="quiet">{t('xray.ruleInactive')}</Tag>}
-                  {needsReview && <Tag tone="warning">{t('xray.ruleNeedsReview')}</Tag>}
-                  <button
-                    type="button"
-                    className={css.iconButton}
-                    aria-label={t('xray.revokeAria', { name: rule.sectionName })}
-                    disabled={pending}
-                    onClick={() => void actions.revokeRule(rule)}
-                  >
-                    <IconCloseOutlineRegular size={12} aria-hidden="true" />
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-        </>
-      )}
-    </section>
-  )
-}
-
-function CompilerSection({ session, policy, actions, t, fmt }: Pick<XRayTabProps, 'session' | 'policy' | 'actions' | 't' | 'fmt'>) {
-  const ids = useId()
-  const sections = session.latestSections
-  const breakpoints = session.latestBreakpoints
-  return (
-    <section className={css.section} aria-labelledby={`${ids}-compiler`}>
-      <h3 id={`${ids}-compiler`} className={css.sectionTitle}>{t('xray.compilerTitle')}</h3>
-      <SegmentedControl
-        id={`${ids}-mode`}
-        label={t('xray.modeLabel')}
-        value={policy.mode}
-        options={MODES.map((mode) => ({ value: mode, label: t(`xray.mode.${mode}`) }))}
-        onChange={(mode) => void actions.setMode(mode)}
-        className={css.segmented}
+    <section className={`${css.card} ${css.stats2}`} aria-label={t('xr.hits')}>
+      <HitStat
+        title={t('xr.prov')}
+        tag={t('xr.provTag')}
+        ratio={provider.rate}
+        note={providerNote}
+        // The pill shows the overall rate; naming it here keeps the two numbers apart.
+        foot={`${overall === null ? '' : `${t('xr.overall', { rate: fmt.percent(overall) })} · `}${t('xr.provFoot')}`}
+        fmt={fmt}
       />
-      <Switch
-        checked={policy.preserveSuffixPrecedence}
-        onChange={(value) => void actions.setPreserveSuffix(value)}
-        label={t('xray.preserveSuffix')}
+      <HitStat
+        title={t('xr.local')}
+        tag={t('xr.localTag')}
+        ratio={local.ratio}
+        note={local.ratio === null
+          ? t('xr.localNone')
+          : t('xr.localNote', { matched: fmt.integer(local.matchedBytes!), total: fmt.integer(local.totalBytes!) })}
+        foot={t('xr.localFoot')}
+        tone="mute"
+        fmt={fmt}
       />
-      <h4 className={css.zoneTitle}>{t('xray.sectionsTitle')}</h4>
-      {sections.length === 0 ? (
-        <p className={css.hint}>{t('xray.noSections')}</p>
-      ) : (
-        ZONES.map((zone) => {
-          const inZone = sections.filter((section) => section.zone === zone)
-          if (inZone.length === 0) return null
-          return (
-            <div key={zone} data-zone={zone}>
-              <h5 className={css.zoneTitle}>{t('xray.zoneCount', { zone: t(`zone.${zone}`), count: fmt.integer(inZone.length) })}</h5>
-              <ul className={css.list}>
-                {inZone.map((section) => (
-                  <li key={`${section.originalIndex}:${section.name}`} className={css.listItem}>
-                    <span className={css.listItemName} title={section.name}>{section.name}</span>
-                    {section.sourcePlugin !== undefined && <span className={css.hint}>{section.sourcePlugin}</span>}
-                    <span className={css.hint}>{fmt.bytes(section.endByte - section.startByte)}</span>
-                    <Tag tone={riskTone(section.risk.level)}>{t(`risk.${section.risk.level}`)}</Tag>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )
-        })
-      )}
-      <h4 className={css.zoneTitle}>{t('xray.breakpointsTitle')}</h4>
-      {breakpoints.length > 0 ? (
-        <ul className={css.list}>
-          {breakpoints.map((breakpoint) => (
-            <li key={`${breakpoint.target}:${breakpoint.index}`} className={css.listItem}>
-              <span className={css.listItemName}>
-                {breakpoint.target === 'tool'
-                  ? t('xray.breakpointTool', { name: breakpoint.name })
-                  : t('xray.breakpointSection', { name: breakpoint.name, byte: fmt.integer(breakpoint.endByte) })}
-              </span>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        <p className={css.hint}>
-          {session.profile?.breakpointStyle === 'implicit-prefix' ? t('xray.implicitBreakpoints') : t('xray.noBreakpoints')}
-        </p>
-      )}
     </section>
   )
 }
 
 export function XRayTab(props: XRayTabProps) {
-  const { session, policy, selection, lastApproval, approvalNotice, pendingKeys, focusRequest, requestFocus, onFocusDone, announce, actions, t, fmt } = props
-  const barTitleId = useId()
+  const { hostInstanceId, session, policy, selection, lastApproval, approvalNotice, pendingKeys, focusRequest, requestFocus, onFocusDone, announce, actions, t, fmt } = props
+  const ids = useId()
   const blame = session.latestBlame
-  const drift = session.latestToolDrift
-  const culpritIndex = useMemo(() => findCulpritSegmentIndex(blame), [blame])
-  const current = blame !== null && selection?.generation === blame.generation ? selection : null
-  const pinned = current?.pinnedIndex ?? null
-  const hovered = current?.hoveredIndex ?? null
-  // A pinned segment stays inspected; hovering previews only while nothing is pinned.
-  const inspectedIndex = pinned ?? hovered
-  const inspected = inspectedIndex === null ? null : (blame?.segments[inspectedIndex] ?? null)
-  const providerHit = blame !== null ? blame.providerHitRate : session.ledger.latestTurnHitRate
-  const onApproved = (): void => requestFocus('approval')
-  const onUndone = (): void => requestFocus('approved')
+  const table = useMemo(() => buildSegmentRows(session, policy, lastApproval), [session, policy, lastApproval])
+  const notice = useMemo(() => deriveCompareNotice(session, policy, table, lastApproval), [session, policy, table, lastApproval])
+  const { rows, mode } = table
+  const current = selection !== undefined && selection.generation === table.generation && selection.hostInstanceId === hostInstanceId
+    ? selection
+    : null
+  const rowOf = (index: number | null | undefined): number | null => (index == null ? null : (table.rowOfSelect.get(index) ?? null))
+  const pinnedRow = rowOf(current?.pinnedIndex)
+  const hoveredRow = rowOf(current?.hoveredIndex)
+  const [confirm, setConfirm] = useState<Confirm | null>(null)
+  const noticeRef = useFocusTarget<HTMLDivElement>('banner', focusRequest, onFocusDone)
+  const rowRef = useFocusTarget<HTMLButtonElement>('row', focusRequest, onFocusDone)
+  const compileOn = isCompileOn(policy.mode)
 
-  const locateCulprit = (): void => {
-    if (blame?.culprit == null) return
-    const label = blame.culprit.attribution.label
-    if (culpritIndex !== null) {
-      actions.setPinned(blame.generation, culpritIndex)
-      requestFocus('pinned')
-      announce(t('xray.locatedCulprit', { label }))
-    } else {
-      requestFocus('culprit')
-      announce(t('xray.locatedRemovedCulprit', { label }))
-    }
+  const select = (setter: (generation: number, index: number | null) => void) => (row: number | null): void => {
+    if (table.generation !== null) setter(table.generation, row === null ? null : rows[row]!.selectIndex)
+  }
+  const pin = select(actions.setPinned)
+  const hover = select(actions.setHovered)
+  const rowName = (row: SegmentRow): string => row.label ?? t(`seg.group.${row.kind}`)
+  const busy = (name: string, plugin: string | null | undefined): boolean => pendingKeys.has(sectionActionKey(name, plugin))
+  const undoBusy = lastApproval !== null && pendingKeys.has(actionKeyOf({ type: 'undo-approval', undoToken: lastApproval.undoToken }))
+
+  /**
+   * The open review still describes the live section it was opened for: same host instance, session
+   * (also the one `actions` target), turn, risk and earlier rule, and the section is still approvable.
+   */
+  const reviewIsLive = (review: Confirm | null): review is Confirm => {
+    if (review === null || review.hostInstanceId !== hostInstanceId || review.sessionId !== session.sessionId
+      || review.sessionId !== actions.sessionId || review.generation !== session.latestGeneration) return false
+    const { name, sourcePlugin } = review.section
+    const live = findLiveSection(session, name, sourcePlugin)
+    const eligibility = canApproveSection(live, policy)
+    return eligibility.eligible && eligibility.needsReview === review.needsReview
+      && JSON.stringify([live!.risk, findApprovalRule(policy, name, sourcePlugin)]) === JSON.stringify([review.section.risk, review.previous])
+  }
+  const confirmOpen = reviewIsLive(confirm)
+  // Switching session, host or turn, or the section changing under the dialog, dismisses it.
+  useEffect(() => {
+    if (confirm !== null && !confirmOpen) setConfirm(null)
+  }, [confirm, confirmOpen])
+
+  const approve = (section: SessionSectionView, from: FocusTarget): void => {
+    // The trigger unmounts once the approval lands optimistically; focus its stable container.
+    requestFocus(from)
+    void actions.approveSection(section, { switchMode: true }).then((result) => {
+      if (result.ok) announce(t('xr.n.approved', { name: section.name }))
+    })
+  }
+  /** `null` undoes the last approval by its token; a rule is revoked directly. */
+  const undo = (rule: DynamicSectionApproval | null): void => {
+    void (rule === null ? actions.undoApproval() : actions.revokeRule(rule)).then((result) => {
+      if (result.ok) announce(t('xr.undone'))
+    })
+  }
+  const closeConfirm = (approved: boolean): void => {
+    if (confirm === null) return
+    setConfirm(null)
+    // Re-checked at commit: never approve into a session, turn or risk other than the reviewed one.
+    if (approved && reviewIsLive(confirm)) approve(confirm.section, confirm.from)
+    else requestFocus(confirm.from)
   }
 
-  return (
-    <div className={css.tab}>
-      <section className={css.section} aria-label={t('tab.xray')}>
-        <div className={css.tiles}>
-          <MetricTile
-            metric="provider"
-            title={t('xray.providerHit')}
-            value={providerHit === null ? t('pill.unreported') : t('pill.percent', { rate: fmt.percent(providerHit) })}
-            unreported={providerHit === null}
-            caption={t('xray.providerHitCaption')}
-          />
-          <MetricTile
-            metric="local"
-            title={t('xray.localMatch')}
-            value={blame === null ? '—' : t('pill.percent', { rate: fmt.percent(blame.localPrefixMatchRatio) })}
-            unreported={blame === null}
-            caption={t('xray.localMatchCaption')}
-          />
+  /** Low risk approves in one click; anything else opens the risk confirmation first. */
+  const approveButton = (section: SessionSectionView, tier: ApproveTier, needsReview: boolean, from: FocusTarget, quiet?: boolean) => {
+    const pending = busy(section.name, section.sourcePlugin)
+    return (
+      <Button
+        variant={tier === 'low' && !quiet ? 'primary' : 'outline'}
+        size="sm"
+        icon={busyIcon(pending)}
+        aria-busy={pending || undefined}
+        disabled={pending}
+        title={compileOn ? undefined : t('xr.turnsOn')}
+        onClick={() => (tier === 'low' ? approve(section, from) : setConfirm({
+          hostInstanceId,
+          sessionId: session.sessionId,
+          generation: session.latestGeneration,
+          section,
+          needsReview,
+          previous: findApprovalRule(policy, section.name, section.sourcePlugin),
+          from,
+        }))}
+      >
+        {/* "…": a confirmation follows. */}
+        {`${t('xr.approve')}${tier === 'low' ? '' : '…'}`}
+      </Button>
+    )
+  }
+  const revokeButton = (rule: DynamicSectionApproval, undoable: boolean) => {
+    const label = t('seg.revoke', { name: rule.sectionName })
+    return (
+      <button
+        type="button"
+        className={css.ibtn}
+        aria-label={label}
+        title={label}
+        disabled={busy(rule.sectionName, rule.sourcePlugin) || (undoable && undoBusy)}
+        onClick={() => undo(undoable ? null : rule)}
+      >
+        <IconCloseOutlineRegular size={12} aria-hidden="true" />
+      </button>
+    )
+  }
+  /** Honest reason with no approve button, plus the immovable reason codes of a live section. */
+  const blockedText = (reason: string, section: SessionSectionView | null) => {
+    // `protected` already names the reason, so its code list would only repeat it.
+    const codes = reason === 'protected' ? []
+      : section?.risk.reasons.filter((entry) => isSectionImmovable({ level: 'low', reasons: [entry] })) ?? []
+    return (
+      <span>
+        {t(`xr.b.${reason}`)}
+        {codes.length > 0 && <span className={css.meta}> {fmt.list(codes.map(({ code }) => t(`risk.why.${code}`)))}</span>}
+      </span>
+    )
+  }
+
+  const renderNotice = (n: CompareNotice) => {
+    let icon: ReactNode = swatch('diff')
+    let tone: 'warn' | undefined
+    let lead: string
+    let cost = false
+    let extra: ReactNode = null
+    let action: ReactNode = null
+    switch (n.kind) {
+      case 'identical':
+      case 'appended':
+        icon = CHECK
+        lead = t(`xr.n.${n.kind}`)
+        break
+      case 'tail':
+        icon = swatch('tail')
+        lead = t('xr.n.tail', { name: n.label })
+        break
+      case 'mid':
+        lead = t('xr.n.mid', { name: n.label })
+        cost = true
+        if (n.fix) action = <Button variant="outline" size="sm" onClick={() => void actions.setCompileEnabled(true)}>{t('xr.enableCompile')}</Button>
+        break
+      case 'removed':
+        icon = swatch('shift')
+        lead = t(n.tail ? 'xr.n.tailRemoved' : 'xr.n.removed', { name: n.label })
+        break
+      case 'part':
+        lead = t(`xr.n.${n.partKind}`, { name: n.label })
+        cost = true
+        break
+      case 'unknown':
+        lead = t('xr.n.unknown')
+        break
+      case 'approvable':
+        lead = t('xr.n.section', { name: n.section.name })
+        cost = true
+        action = approveButton(n.section, n.tier, n.needsReview, 'banner')
+        break
+      case 'blocked':
+        lead = t('xr.n.section', { name: n.section?.name ?? n.label })
+        cost = true
+        extra = blockedText(n.reason, n.section)
+        break
+      case 'approved': {
+        const pending = busy(n.rule.sectionName, n.rule.sourcePlugin) || (n.undoable && undoBusy)
+        icon = n.active ? CHECK : WARN
+        if (!n.active) tone = 'warn'
+        lead = pending ? t('xr.n.pending') : t(n.active ? 'xr.n.approved' : 'xr.n.inactive', { name: n.section.name })
+        action = (
+          <>
+            {!n.active && (
+              <Button variant="outline" size="sm" onClick={() => void actions.setMode('with-approved-overrides')}>{t('xr.useApproved')}</Button>
+            )}
+            <Button variant="outline" size="sm" disabled={pending} aria-busy={pending || undefined} onClick={() => undo(n.undoable ? null : n.rule)}>
+              {t('xr.undo')}
+            </Button>
+          </>
+        )
+      }
+    }
+    const sentence = fmt.clauses([
+      lead,
+      cost && table.collateralBytes > 0
+        && t('xr.n.cost', { bytes: fmt.bytes(table.collateralBytes), tokens: fmt.tokens(table.collateralTokens) }),
+      cost && blame?.estimatedWastedUsd != null && t('xr.n.usd', { amount: fmt.usd(blame.estimatedWastedUsd) }),
+    ])
+    return (
+      <div ref={noticeRef} tabIndex={-1} role="status" className={css.notice} data-tone={tone} data-notice={n.kind}>
+        {icon}
+        <p>
+          {sentence}
+          {extra !== null && <>{t('meta.end')}{extra}</>}
+        </p>
+        {action !== null && <div className={css.btns}>{action}</div>}
+      </div>
+    )
+  }
+
+  const drift = session.latestToolDrift
+  const driftText = drift?.hasDrift
+    ? [
+        drift.added.length > 0 && `+${fmt.list(drift.added)}`,
+        drift.removed.length > 0 && `−${fmt.list(drift.removed)}`,
+        drift.changed.length > 0 && `~${fmt.list(drift.changed)}`,
+      ].filter(Boolean).join(' · ')
+    : ''
+  const culprit = blame?.culprit?.attribution.label
+  const cellLabel = (cell: StripCell): string => fmt.clauses([
+    t('xr.cell', { status: t(`seg.st.${cell.status}`), label: rowName(rows[cell.rowIndex]!), bytes: fmt.bytes(cell.bytes) }),
+    cell.rowIndices.length > 1 && fmt.plural('seg.count', cell.rowIndices.length, { count: cell.rowIndices.length }),
+  ])
+  const showLastApproval = lastApproval !== null && !(notice?.kind === 'approved' && notice.undoable)
+  const overrides = policy.mode === 'with-approved-overrides'
+  const idleRules = overrides ? 0 : policy.approvedSectionRules.length
+
+  const renderInspector = (row: SegmentRow) => {
+    const { attribution: source, section } = row
+    const level = section?.risk.level ?? source?.risk
+    // The culprit's approval lives in the banner; a shifted row only moved because the culprit was
+    // removed, so approving it would be bogus.
+    const eligibility = section !== null && !row.isCulprit && row.status !== 'shift' ? canApproveSection(section, policy) : null
+    // A row joined to its own live section reports that section's span (wire spans also hold the
+    // separator before it); a row whose span does not contain the section keeps its own.
+    const span = section !== null && row.startByte <= section.startByte && section.endByte <= row.endByte ? section : row
+    // Two full sentences: joined as sentences, not clauses.
+    const approveHint = [row.status === 'hit' && t('xr.hitHint'), !compileOn && t('xr.turnsOn')].filter(Boolean).join(' ')
+    const fact = (label: string, value: ReactNode) => (
+      <>
+        <dt>{label}</dt>
+        <dd>{value}</dd>
+      </>
+    )
+    return (
+      <div role="row" className={css.irow}>
+        <div role="cell">
+          <section id={`${ids}-insp`} className={css.insp} aria-label={t('seg.insp')}>
+            <dl className={css.facts}>
+              {fact(t('seg.f.src'), fmt.clauses([t(`kind.${row.kind}`), source?.sourcePlugin ?? section?.sourcePlugin ?? source?.sourceKind]))}
+              {source && fact(t('seg.f.conf'), t(`conf.${source.confidence}`))}
+              {level !== undefined && fact(t('seg.f.risk'), (
+                <>
+                  <Tag tone={riskTone(level)}>{t(`risk.${level}`)}</Tag>
+                  {section && section.risk.reasons.length > 0 && ` ${fmt.list(section.risk.reasons.map(({ code }) => t(`risk.why.${code}`)))}`}
+                </>
+              ))}
+              {fact(t('seg.f.pos'), <span className={css.num}>{t('seg.pos', { start: fmt.integer(span.startByte), end: fmt.integer(span.endByte) })}</span>)}
+              {fact(t('seg.f.len'), fmt.clauses([
+                fmt.bytes(span.endByte - span.startByte),
+                row.estimatedTokens !== null && t('seg.est', { tokens: fmt.tokens(row.estimatedTokens) }),
+                row.cachedBytes > 0 && t('seg.cached', { bytes: fmt.bytes(row.cachedBytes) }),
+              ]))}
+              {table.totalBytes > 0 && fact(t('seg.f.share'), `${fmt.percent(row.bytes / table.totalBytes)}%`)}
+              {section && fact(t('seg.f.zone'), t(`zone.${section.zone}`))}
+              {row.memberCount > 1 && fact(t('seg.f.members'), fmt.clauses([
+                fmt.list(row.memberLabels),
+                row.memberCount > row.memberLabels.length && `+${row.memberCount - row.memberLabels.length}`,
+              ]))}
+            </dl>
+            {eligibility !== null && (eligibility.eligible ? (
+              <>
+                <div className={css.btns}>{approveButton(section!, approveTier(section!, eligibility.needsReview), eligibility.needsReview, 'row', true)}</div>
+                {approveHint && <p className={css.hint}>{approveHint}</p>}
+              </>
+            ) : eligibility.reason !== 'already-approved' && (
+              <p className={css.hint}>{blockedText(eligibility.reason!, section)}</p>
+            ))}
+          </section>
         </div>
-        {blame !== null && (
-          <p className={css.muted}>
-            {fmt.clauses([
-              fmt.plural('xray.wastedTokens', blame.estimatedWastedTokens, { tokens: fmt.tokens(blame.estimatedWastedTokens) }),
-              blame.estimatedWastedUsd === null
-                ? t('xray.unpricedUnverified')
-                : t('xray.wastedUsd', { amount: fmt.usd(blame.estimatedWastedUsd) }),
-            ])}
-          </p>
+      </div>
+    )
+  }
+
+  const confirmRule = confirmOpen && confirm.needsReview ? confirm.previous : null
+
+  return (
+    <>
+      <HitCards session={session} t={t} fmt={fmt} />
+
+      <section className={css.sec} aria-labelledby={`${ids}-cmp`}>
+        <div className={css.head}>
+          <h3 id={`${ids}-cmp`}>{t('xr.cmp')}</h3>
+          {blame !== null && (
+            <span className={`${css.meta} ${css.num}`}>{t('xr.cmpTurns', { n: blame.generation, p: blame.previousGeneration })}</span>
+          )}
+        </div>
+        {blame === null ? (
+          <Empty title={t('xr.cmpEmpty')} sub={t('xr.cmpEmptySub')} />
+        ) : (
+          <>
+            <p className={css.hint}>{t('xr.cmpHint')}</p>
+            {!blame.sameRoute && <p className={css.slim}>{t('xr.route')}</p>}
+            {driftText && <p className={css.slim} title={driftText}>{t('xr.drift', { changes: driftText })}</p>}
+            <XRayBar
+              cells={table.cells}
+              mark={table.mark}
+              pinnedRow={pinnedRow}
+              hoveredRow={hoveredRow}
+              onHover={hover}
+              onPin={pin}
+              label={t('xr.strip')}
+              summary={fmt.clauses([
+                t('xr.sumHit', { bytes: fmt.bytes(table.hitBytes) }),
+                culprit !== undefined && t('xr.sumDiff', { name: culprit }),
+                table.collateralBytes > 0 && t('xr.sumLost', { bytes: fmt.bytes(table.collateralBytes) }),
+              ])}
+              cellLabel={cellLabel}
+              showBreakpoints={session.latestBreakpoints.length > 0}
+              t={t}
+            />
+            {notice !== null && renderNotice(notice)}
+          </>
         )}
-        {blame !== null && !blame.sameRoute && (
-          <div className={css.banner} data-tone="warning" role="status">
-            <span className={css.bannerText}>{t('xray.routeChanged')}</span>
+        {showLastApproval && (
+          <div role="status" className={css.notice} data-tone={overrides ? undefined : 'warn'}>
+            {overrides ? CHECK : WARN}
+            <p>{t(overrides ? 'xr.n.approved' : 'xr.n.inactive', { name: lastApproval!.sectionName })}</p>
+            <div className={css.btns}>
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label={t('seg.revoke', { name: lastApproval!.sectionName })}
+                aria-busy={undoBusy || undefined}
+                disabled={undoBusy}
+                onClick={() => undo(null)}
+              >
+                {t('xr.undo')}
+              </Button>
+            </div>
           </div>
         )}
-        {drift?.hasDrift === true && <ToolDriftAlert drift={drift} t={t} fmt={fmt} />}
+        {approvalNotice !== null && (
+          <div role="status" className={css.ban}>
+            <span>{UNDO_KEPT_RE.test(approvalNotice) ? t('xr.undoKept') : approvalNotice}</span>
+            <button type="button" className={css.ibtn} aria-label={t('dr.dismiss')} onClick={actions.dismissApprovalNotice}>
+              <IconCloseOutlineRegular size={14} aria-hidden="true" />
+            </button>
+          </div>
+        )}
       </section>
 
-      {blame === null ? (
-        <p className={css.empty}>{t('xray.needTwoTurns')}</p>
-      ) : (
-        <section className={css.section} aria-labelledby={barTitleId}>
-          <div className={css.sectionHeader}>
-            <h3 id={barTitleId} className={css.sectionTitle}>{t('xray.barTitle')}</h3>
-            <Button variant="outline" size="sm" disabled={blame.culprit === null} onClick={locateCulprit}>
-              {t('xray.locateCulprit')}
-            </Button>
-          </div>
-          <XRayBar
-            segments={blame.segments}
-            totalBytes={blame.nextBytes}
-            firstDifferenceByte={blame.firstDifferenceByte}
-            culpritSegmentIndex={culpritIndex}
-            pinnedIndex={pinned}
-            hoveredIndex={hovered}
-            onHover={(index) => actions.setHovered(blame.generation, index)}
-            onPin={(index) => actions.setPinned(blame.generation, index)}
-            focusPinnedRequest={focusRequest?.target === 'pinned' ? focusRequest.nonce : undefined}
-            onFocusRequestDone={onFocusDone}
-            t={t}
-            fmt={fmt}
-          />
-          {inspected === null || inspectedIndex === null ? (
-            <p className={css.hint}>{t('xray.selectHint')}</p>
-          ) : (
-            <SegmentInspector
-              segment={inspected}
-              isCulprit={blame.culprit !== null && sameContributor(inspected.attribution, blame.culprit.attribution)}
-              blame={blame}
-              session={session}
-              policy={policy}
-              pendingKeys={pendingKeys}
-              onApproved={onApproved}
-              actions={actions}
-              t={t}
-              fmt={fmt}
-            />
-          )}
-          {blame.culprit !== null && (
-            <CulpritCard
-              blame={blame}
-              culpritIndex={culpritIndex}
-              session={session}
-              policy={policy}
-              pendingKeys={pendingKeys}
-              focusRequest={focusRequest}
-              onFocusDone={onFocusDone}
-              onApproved={onApproved}
-              actions={actions}
-              t={t}
-              fmt={fmt}
-            />
-          )}
-        </section>
-      )}
-
-      {lastApproval !== null && (
-        <ApprovalBanner
-          last={lastApproval}
-          policy={policy}
-          pendingKeys={pendingKeys}
-          focusRequest={focusRequest}
-          onFocusDone={onFocusDone}
-          onUndone={onUndone}
-          actions={actions}
-          t={t}
-          fmt={fmt}
-        />
-      )}
-      {approvalNotice !== null && (
-        <div className={css.banner} role="status" data-approval-notice="">
-          <span className={css.bannerText}>{approvalNotice}</span>
-          <button type="button" className={css.iconButton} aria-label={t('drawer.dismiss')} onClick={actions.dismissApprovalNotice}>
-            <IconCloseOutlineRegular size={14} aria-hidden="true" />
-          </button>
+      <section className={css.sec} aria-labelledby={`${ids}-cmpl`}>
+        <div className={css.head}>
+          <h3 id={`${ids}-cmpl`}>{t('xr.compile')}</h3>
+          <LabeledSwitch label={t('xr.compileSwitch')} checked={compileOn} onChange={(on) => void actions.setCompileEnabled(on)} />
         </div>
-      )}
+        <div className={css.compile} data-off={compileOn ? undefined : ''}>
+          <Seg
+            label={t('xr.modeLabel')}
+            layout="stack"
+            value={policy.mode}
+            options={MODES.map((value) => ({ value, label: t(`xr.mode.${value}`) }))}
+            onSelect={(value) => {
+              if (value === policy.mode) return
+              void (value === 'observe-only' ? actions.setCompileEnabled(false) : actions.setMode(value))
+            }}
+          />
+          <p className={css.hint}>
+            {compileOn ? t(`xr.modeDesc.${policy.mode}`) : t('xr.compileOff', { mode: t(`xr.mode.${props.lastActiveMode}`) })}
+          </p>
+        </div>
+        {idleRules > 0 && (
+          <p className={css.hint}>
+            {fmt.plural('xr.rulesIdle', idleRules, { count: idleRules })}{' '}
+            <button type="button" className={css.link} onClick={() => void actions.setMode('with-approved-overrides')}>{t('xr.useApproved')}</button>
+          </p>
+        )}
+      </section>
 
-      <ApprovedRules
-        session={session}
-        policy={policy}
-        pendingKeys={pendingKeys}
-        focusRequest={focusRequest}
-        onFocusDone={onFocusDone}
-        actions={actions}
-        t={t}
-      />
+      <section className={css.sec} aria-labelledby={`${ids}-seg`}>
+        <div className={css.head}>
+          <h3 id={`${ids}-seg`}>{t('seg.title')}</h3>
+          {rows.length > 0 && (
+            <span className={css.meta}>
+              {fmt.clauses([
+                fmt.plural('seg.total', rows.length, { count: rows.length, bytes: fmt.bytes(table.totalBytes) }),
+                table.totalTokens !== null && t('seg.est', { tokens: fmt.tokens(table.totalTokens) }),
+              ])}
+            </span>
+          )}
+        </div>
+        {mode === 'single' && <p className={css.meta}>{t('seg.onlySystem')}</p>}
+        {rows.length === 0 ? (
+          <Empty title={t('seg.empty')} sub={t('seg.emptySub')} />
+        ) : (
+          <div role="table" aria-label={t('seg.title')} className={css.tbl}>
+            <div role="row" className={`${css.srow} ${css.th}`}>
+              {(['idx', 'name', 'turn', 'bytes'] as const).map((column) => (
+                <span key={column} role="columnheader" className={column === 'bytes' ? css.r : undefined}>{t(`seg.col.${column}`)}</span>
+              ))}
+            </div>
+            {rows.map((row) => {
+              const pinned = row.index === pinnedRow
+              const plugin = row.attribution?.sourcePlugin ?? row.section?.sourcePlugin
+              const sub = plugin
+                ?? (row.variables.length > 0
+                  ? t('seg.vars', { names: fmt.clauses([fmt.list(row.variables.slice(0, 2)), row.variables.length > 2 && `+${row.variables.length - 2}`]) })
+                  : row.memberCount > 1 ? fmt.plural('seg.count', row.memberCount, { count: row.memberCount }) : null)
+              const toggle = (): void => pin(pinned ? null : row.index)
+              return (
+                <Fragment key={row.index}>
+                  <div
+                    role="row"
+                    className={css.srow}
+                    data-sel={pinned ? '' : undefined}
+                    data-hover={row.index === hoveredRow ? '' : undefined}
+                    onMouseEnter={() => hover(row.index)}
+                    onMouseLeave={() => hover(null)}
+                    onClick={(event: MouseEvent) => {
+                      if (!(event.target as Element).closest('button')) toggle()
+                    }}
+                  >
+                    <span role="cell" className={`${css.num} ${css.meta}`}>{row.index + 1}</span>
+                    <div role="cell" className={css.nm}>
+                      <button
+                        type="button"
+                        ref={pinned ? rowRef : undefined}
+                        className={css.name}
+                        aria-pressed={pinned}
+                        aria-controls={pinned ? `${ids}-insp` : undefined}
+                        onClick={toggle}
+                      >
+                        {rowName(row)}
+                      </button>
+                      {sub !== null && <span className={css.meta}>{sub}</span>}
+                      {row.breakpoints.map((n) => <Tag key={n} tone="quiet">{t('seg.chip.bp', { n })}</Tag>)}
+                      {row.approval !== 'none' && <Tag tone={CHIP_TONE[row.approval]}>{t(`seg.chip.${row.approval}`)}</Tag>}
+                      {row.rule !== null && revokeButton(row.rule, row.undoable)}
+                    </div>
+                    <span role="cell" className={css.st} data-s={row.status}>
+                      {swatch(row.status)}
+                      {row.status === 'none' ? t(`zone.${row.section!.zone}`) : t(`seg.st.${row.status}`)}
+                    </span>
+                    <span role="cell" className={`${css.num} ${css.bytes}`}>
+                      {fmt.bytes(row.bytes)}
+                      {row.estimatedTokens !== null && <span className={css.meta}>{t('seg.estRow', { tokens: fmt.tokens(row.estimatedTokens) })}</span>}
+                    </span>
+                  </div>
+                  {pinned && renderInspector(row)}
+                </Fragment>
+              )
+            })}
+          </div>
+        )}
+        {table.detachedBreakpoints.map(({ number, name }) => (
+          <p key={number} className={css.meta}>{t('seg.bpLoose', { n: number, name })}</p>
+        ))}
+        {table.orphanRules.length > 0 && (
+          <div role="group" aria-label={t('seg.orphans')}>
+            <p className={css.meta} aria-hidden="true">{t('seg.orphans')}</p>
+            <ul className={css.chips}>
+              {table.orphanRules.map(({ rule, inactive, undoable }) => (
+                <li key={JSON.stringify([rule.sectionName, rule.sourcePlugin ?? null])}>
+                  <span>{rule.sectionName}</span>
+                  {inactive && <Tag tone="quiet">{t('seg.chip.inactive')}</Tag>}
+                  {revokeButton(rule, undoable)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
 
-      <CompilerSection session={session} policy={policy} actions={actions} t={t} fmt={fmt} />
-    </div>
+      <Modal
+        open={confirmOpen}
+        onClose={() => closeConfirm(false)}
+        title={confirmOpen ? t('xr.rc.title', { name: confirm.section.name }) : ''}
+        closeLabel={t('dr.cancel')}
+        tone="warning"
+        footer={(
+          <>
+            <Button variant="outline" onClick={() => closeConfirm(false)}>{t('dr.cancel')}</Button>
+            <Button variant="primary" onClick={() => closeConfirm(true)}>{t('xr.rc.ok')}</Button>
+          </>
+        )}
+      >
+        {confirmOpen && (
+          <div className={`${css.vars} ${css.modal}`}>
+            <p className={css.hint}>{t(confirm.needsReview ? 'xr.rc.review' : 'xr.rc.lead')}</p>
+            <p className={css.chips}>
+              <span>{t('seg.f.risk')}</span>
+              <Tag tone={riskTone(confirm.section.risk.level)}>{t(`risk.${confirm.section.risk.level}`)}</Tag>
+              {confirmRule !== null && <span className={css.meta}>{t('xr.rc.was', { level: t(`risk.${confirmRule.approvedRiskLevel}`) })}</span>}
+            </p>
+            <ul className={css.list}>
+              {confirm.section.risk.reasons.map(({ code }) => (
+                <li key={code}>
+                  {t(`risk.why.${code}`)}
+                  {confirmRule !== null && !confirmRule.approvedRiskReasons.includes(code) && <Tag tone="warning">{t('xr.rc.new')}</Tag>}
+                </li>
+              ))}
+            </ul>
+            <p className={css.hint}>{t('xr.rc.effect')}</p>
+          </div>
+        )}
+      </Modal>
+    </>
   )
 }

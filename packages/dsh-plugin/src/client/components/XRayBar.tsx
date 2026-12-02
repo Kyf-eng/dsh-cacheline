@@ -1,144 +1,73 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type RefObject } from 'react'
-import type { XRaySegment, XRaySegmentStatus } from '@dsh-cacheline/core'
+/** @jsxRuntime classic */
+/** @jsx h */
+/** @jsxFrag Fragment */
+import { Fragment, h } from './jsx.js'
+import { useEffect, useRef, useState, type CSSProperties, type FocusEvent, type KeyboardEvent } from 'react'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
-import type { Formatter } from '../format.js'
-import { layoutXRay } from '../selectors.js'
+import type { StripCell, StripMark } from '../selectors.js'
+import { rovingIndex } from './ui.js'
 import css from './XRayBar.module.css'
+import dcss from './XRayDrawer.module.css'
 
-export const XRAY_STATUSES: readonly XRaySegmentStatus[] = [
-  'cached',
-  'mutated',
-  'invalidated-downstream',
-  'dynamic-tail',
-  'new-tail',
-]
-
-/** Used until the bar has been measured (and in environments without layout). */
-const FALLBACK_WIDTH_PX = 320
+// Status swatch and its label; `new` also covers dynamic content placed last.
+const LEGEND = [['hit', 'seg.st.hit'], ['diff', 'xr.mark'], ['collateral', 'seg.st.collateral'], ['new', 'xr.lg.new']] as const
 
 export interface XRayBarProps {
-  readonly segments: readonly XRaySegment[]
-  readonly totalBytes: number
-  readonly firstDifferenceByte: number | null
-  /** Segment that belongs to the culprit itself (not merely the one at the first differing byte). */
-  readonly culpritSegmentIndex: number | null
-  /** Source segment indices (stable across re-layouts), not block indices. */
-  readonly pinnedIndex: number | null
-  readonly hoveredIndex: number | null
-  readonly onHover: (segmentIndex: number | null) => void
-  readonly onPin: (segmentIndex: number | null) => void
-  /** A new value moves keyboard focus onto the pinned block (drill-in, locate culprit). */
-  readonly focusPinnedRequest?: number
-  readonly onFocusRequestDone?: () => void
+  readonly cells: readonly StripCell[]
+  readonly mark: StripMark | null
+  /** Rows of the segment table, not cell indices. */
+  readonly pinnedRow: number | null
+  readonly hoveredRow: number | null
+  readonly onHover: (row: number | null) => void
+  readonly onPin: (row: number | null) => void
+  readonly label: string
+  /** Screen-reader summary of the comparison, rendered after the listbox. */
+  readonly summary: string
+  readonly cellLabel: (cell: StripCell) => string
+  readonly showBreakpoints: boolean
   readonly t: Translate
-  readonly fmt: Formatter
 }
 
-/** Measured before paint, so the first frame never flashes the fallback layout. */
-function useMeasuredWidth(ref: RefObject<HTMLElement | null>): number {
-  const [width, setWidth] = useState(FALLBACK_WIDTH_PX)
-  useLayoutEffect(() => {
-    const element = ref.current
-    if (!element) return
-    const initial = element.getBoundingClientRect().width
-    if (initial > 0) setWidth(initial)
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver((entries) => {
-      const next = entries[entries.length - 1]?.contentRect.width ?? 0
-      if (next > 0) setWidth(next)
-    })
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [ref])
-  return width
+const weight = (cell: StripCell): CSSProperties => ({ '--w': cell.bytes } as CSSProperties)
+
+/** The pinned row's one selected option: its changed cell when the row is split, else its first. */
+function selectedCellOf(cells: readonly StripCell[], row: number | null): number {
+  const own = (cell: StripCell) => row !== null && cell.rowIndices.includes(row)
+  const changed = cells.findIndex((cell) => own(cell) && (cell.status === 'diff' || cell.status === 'shift'))
+  return changed >= 0 ? changed : cells.findIndex(own)
 }
 
-export function XRayBar({
-  segments,
-  totalBytes,
-  firstDifferenceByte,
-  culpritSegmentIndex,
-  pinnedIndex,
-  hoveredIndex,
-  onHover,
-  onPin,
-  focusPinnedRequest,
-  onFocusRequestDone,
-  t,
-  fmt,
-}: XRayBarProps) {
-  const rootRef = useRef<HTMLDivElement>(null)
-  const optionRefs = useRef<(HTMLDivElement | null)[]>([])
-  const width = useMeasuredWidth(rootRef)
-  const layout = useMemo(
-    () => layoutXRay(segments, totalBytes, width, firstDifferenceByte, culpritSegmentIndex),
-    [segments, totalBytes, width, firstDifferenceByte, culpritSegmentIndex],
-  )
-  const { blocks } = layout
-  const blockOf = (segmentIndex: number | null): number | null =>
-    segmentIndex === null ? null : (layout.blockOfSegment[segmentIndex] ?? null)
-  const pinnedBlock = blockOf(pinnedIndex)
-  const hoveredBlock = blockOf(hoveredIndex)
-  const last = blocks.length - 1
-  const clampBlock = (index: number): number => Math.min(Math.max(index, 0), Math.max(last, 0))
-  // Roving tab stop follows the block the user last focused; an external pin moves it there too.
-  const [focusBlock, setFocusBlock] = useState(() => pinnedBlock ?? 0)
+/**
+ * Three sibling flex rows with identical children, each weighted by bytes: flags above, the cells,
+ * and the first-difference mark below. Layout is pure CSS, so nothing is measured in JS.
+ */
+export function XRayBar({ cells, mark, pinnedRow, hoveredRow, onHover, onPin, label, summary, cellLabel, showBreakpoints, t }: XRayBarProps) {
+  const refs = useRef<(HTMLDivElement | null)[]>([])
+  // Single-select listbox: one option is `aria-selected`; the row's other cells only get a highlight.
+  const pinnedCell = selectedCellOf(cells, pinnedRow)
+  // The roving tab stop follows the cell the user last focused; an external pin moves it there too.
+  const [focusCell, setFocusCell] = useState(Math.max(pinnedCell, 0))
   useEffect(() => {
-    if (pinnedBlock !== null) setFocusBlock(pinnedBlock)
-  }, [pinnedBlock])
-  const tabStop = clampBlock(focusBlock)
-
-  const handledRequest = useRef<number | undefined>(undefined)
-  useEffect(() => {
-    if (focusPinnedRequest === undefined || handledRequest.current === focusPinnedRequest || pinnedBlock === null) return
-    handledRequest.current = focusPinnedRequest
-    setFocusBlock(pinnedBlock)
-    optionRefs.current[pinnedBlock]?.focus()
-    onFocusRequestDone?.()
-  })
-
-  const moveFocus = (index: number): void => {
-    const next = clampBlock(index)
-    const block = blocks[next]
-    if (!block) return
-    setFocusBlock(next)
-    optionRefs.current[next]?.focus()
-    onHover(block.primaryIndex)
-  }
-
-  const togglePin = (index: number): void => {
-    const block = blocks[index]
-    if (!block) return
-    setFocusBlock(index)
-    onPin(pinnedBlock === index ? null : block.primaryIndex)
-  }
+    if (pinnedCell >= 0) setFocusCell(pinnedCell)
+  }, [pinnedCell])
+  const tabStop = Math.min(focusCell, cells.length - 1)
+  const end = mark?.cell === 'end'
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>, index: number): void => {
-    switch (event.key) {
-      case 'ArrowRight':
-        moveFocus(index + 1)
-        break
-      case 'ArrowLeft':
-        moveFocus(index - 1)
-        break
-      case 'Home':
-        moveFocus(0)
-        break
-      case 'End':
-        moveFocus(last)
-        break
-      case 'Enter':
-      case ' ':
-        togglePin(index)
-        break
-      case 'Escape':
-        // Only consume Escape when there is something to clear; otherwise let DSH close the pane.
-        if (pinnedIndex === null && hoveredIndex === null) return
-        onPin(null)
-        onHover(null)
-        break
-      default:
-        return
+    const cell = cells[index]!
+    const next = rovingIndex(event.key, index, cells.length)
+    if (next !== null) {
+      setFocusCell(next)
+      refs.current[next]?.focus()
+      onHover(cells[next]!.rowIndex)
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      onPin(cell.rowIndices.includes(pinnedRow ?? -1) ? null : cell.rowIndex)
+    } else if (event.key === 'Escape' && (pinnedRow !== null || hoveredRow !== null)) {
+      // Only consume Escape when there is something to clear; otherwise DSH may close the pane.
+      onPin(null)
+      onHover(null)
+    } else {
+      return
     }
     event.preventDefault()
   }
@@ -147,72 +76,74 @@ export function XRayBar({
     if (!event.currentTarget.contains(event.relatedTarget as Node | null)) onHover(null)
   }
 
-  const caption = firstDifferenceByte === null
-    ? t('xray.noDifference')
-    : firstDifferenceByte >= totalBytes
-      ? t('xray.culpritCaretEnd', { byte: fmt.integer(firstDifferenceByte) })
-      : t('xray.culpritCaret', { byte: fmt.integer(firstDifferenceByte) })
-
   return (
-    <div className={css.root} ref={rootRef}>
-      {blocks.length === 0 ? (
-        <p className={css.empty}>{t('xray.emptyBar')}</p>
-      ) : (
-        <>
-          <div className={css.caretTrack} aria-hidden="true">
-            {layout.culpritLeftPercent !== null && (
-              <span className={css.caret} data-xray-caret="" style={{ left: `${layout.culpritLeftPercent}%` }} />
-            )}
+    <div className={css.strip}>
+      <div className={`${css.row} ${css.ticks}`} aria-hidden="true">
+        {cells.map((cell, index) => (
+          <div key={index} style={weight(cell)} data-bp={cell.breakpoint ?? undefined}>
+            {cell.breakpoint !== null && <span className={`${css.bp} ${dcss.num}`}>{cell.breakpoint}</span>}
           </div>
+        ))}
+        {end && <div className={css.end} />}
+      </div>
+      <div
+        role="listbox"
+        aria-orientation="horizontal"
+        aria-label={label}
+        className={`${css.row} ${css.bars}`}
+        onMouseLeave={() => onHover(null)}
+        onBlur={onBlur}
+      >
+        {cells.map((cell, index) => (
           <div
-            role="listbox"
-            aria-orientation="horizontal"
-            aria-label={t('xray.barLabel')}
-            className={css.bar}
-            onMouseLeave={() => onHover(null)}
-            onBlur={onBlur}
+            key={index}
+            ref={(element) => {
+              refs.current[index] = element
+            }}
+            role="option"
+            aria-selected={index === pinnedCell}
+            data-row-sel={index !== pinnedCell && pinnedRow !== null && cell.rowIndices.includes(pinnedRow) ? '' : undefined}
+            aria-label={cellLabel(cell)}
+            tabIndex={index === tabStop ? 0 : -1}
+            className={css.cell}
+            data-s={cell.status}
+            data-hover={hoveredRow !== null && cell.rowIndices.includes(hoveredRow) ? '' : undefined}
+            style={weight(cell)}
+            onMouseEnter={() => onHover(cell.rowIndex)}
+            onClick={() => onPin(cell.rowIndices.includes(pinnedRow ?? -1) ? null : cell.rowIndex)}
+            onFocus={() => setFocusCell(index)}
+            onKeyDown={(event) => onKeyDown(event, index)}
+          />
+        ))}
+        {end && <div className={css.end} aria-hidden="true" />}
+      </div>
+      <p className={dcss.sr}>{summary}</p>
+      <div className={`${css.row} ${css.marks}`} aria-hidden="true">
+        {cells.map((cell, index) => (
+          // The triangle sits on the first different byte (`--at` inside its cell); only the label shifts.
+          <div
+            key={index}
+            style={mark?.cell === index ? { ...weight(cell), '--at': `${mark.at * 100}%` } as CSSProperties : weight(cell)}
+            data-align={mark?.cell === index ? mark.align : undefined}
           >
-            {blocks.map((block, index) => {
-              const primary = segments[block.primaryIndex]
-              const merged = block.segmentIndices.length - 1
-              const label = t('xray.segmentAria', {
-                status: t(`segment.${block.status}`),
-                label: primary?.attribution.label ?? '',
-                bytes: fmt.bytes(block.bytes),
-              })
-              return (
-                <div
-                  key={block.primaryIndex}
-                  ref={(element) => {
-                    optionRefs.current[index] = element
-                  }}
-                  role="option"
-                  aria-selected={pinnedBlock === index}
-                  aria-label={merged > 0 ? fmt.clauses([label, fmt.plural('xray.mergedCount', merged)]) : label}
-                  tabIndex={index === tabStop ? 0 : -1}
-                  className={css.block}
-                  data-status={block.status}
-                  data-hovered={hoveredBlock === index ? 'true' : undefined}
-                  data-culprit={layout.culpritBlockIndex === index ? 'true' : undefined}
-                  style={{ width: `${block.widthPercent}%` }}
-                  onMouseEnter={() => onHover(block.primaryIndex)}
-                  onClick={() => togglePin(index)}
-                  onFocus={() => setFocusBlock(index)}
-                  onKeyDown={(event) => onKeyDown(event, index)}
-                />
-              )
-            })}
+            {mark?.cell === index && <span className={css.mk}>{t('xr.mark')}</span>}
           </div>
-        </>
-      )}
-      <p className={css.caption}>{caption}</p>
-      <ul className={css.legend} aria-label={t('xray.legend')}>
-        {XRAY_STATUSES.map((status) => (
-          <li key={status} className={css.legendItem}>
-            <span className={`${css.block} ${css.swatch}`} data-status={status} aria-hidden="true" />
-            {t(`segment.${status}`)}
+        ))}
+        {end && <div className={css.end} data-align="end"><span className={css.mk}>{t('xr.markEnd')}</span></div>}
+      </div>
+      <ul className={`${dcss.legend} ${css.legend}`}>
+        {LEGEND.map(([status, key]) => (
+          <li key={status}>
+            <i className={dcss.sw} data-s={status} aria-hidden="true" />
+            {t(key)}
           </li>
         ))}
+        {showBreakpoints && (
+          <li>
+            <i className={`${css.bp} ${dcss.num}`} aria-hidden="true">1</i>
+            {t('xr.lg.bp')}
+          </li>
+        )}
       </ul>
     </div>
   )

@@ -1,4 +1,5 @@
-import type { CachelineStateSnapshot } from '../shared/protocol.js'
+import { isRenderableTimestamp, type CachelineStateSnapshot, type SessionCachelineView } from '../shared/protocol.js'
+import { isValidKeepaliveConfig, isValidProviderOverride } from './settings-draft.js'
 
 /**
  * Ingress validation for host snapshots. Everything the selectors and components dereference is
@@ -7,18 +8,27 @@ import type { CachelineStateSnapshot } from '../shared/protocol.js'
  */
 
 type Rec = Record<string, unknown>
+type PresentationFields = 'recentProbes' | 'lastTurnAtMs' | 'latestUsage'
+type WireSession = Omit<SessionCachelineView, PresentationFields> & Partial<Pick<SessionCachelineView, PresentationFields>>
+type WireSnapshot = Omit<CachelineStateSnapshot, 'sessions'> & { readonly sessions: readonly WireSession[] }
 
 const isRecord = (value: unknown): value is Rec =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+const isNonNegativeNumber = (value: unknown): value is number => isFiniteNumber(value) && value >= 0
 const isString = (value: unknown): value is string => typeof value === 'string'
 const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean'
 const isNullable = <T>(check: (value: unknown) => value is T) => (value: unknown): value is T | null =>
   value === null || check(value)
 const isOptional = <T>(check: (value: unknown) => value is T) => (value: unknown): value is T | undefined =>
   value === undefined || check(value)
-const isArrayOf = <T>(check: (value: unknown) => boolean) => (value: unknown): value is T[] =>
-  Array.isArray(value) && value.every(check)
+const isArrayOf = <T>(check: (value: unknown) => boolean, maxLength = Infinity) => (value: unknown): value is T[] => {
+  if (!Array.isArray(value) || value.length > maxLength) return false
+  for (const item of value) {
+    if (!check(item)) return false
+  }
+  return true
+}
 
 const MODES = new Set(['observe-only', 'safe-context-only', 'with-approved-overrides'])
 const RISK_LEVELS = new Set(['low', 'medium', 'high'])
@@ -28,8 +38,17 @@ const SEGMENT_STATUSES = new Set(['cached', 'mutated', 'invalidated-downstream',
 const CIRCUITS = new Set(['closed', 'open', 'half-open'])
 const ZONES = new Set(['static-prefix', 'dynamic', 'protected-suffix'])
 const TTL_KINDS = new Set(['sliding', 'long-opaque', 'unknown'])
+const OPTIONAL_USAGE_FIELDS = ['cacheReadTokens', 'cacheWriteTokens', 'totalTokens', 'reasoningTokens']
+const PROBE_LOG_FIELDS = new Set(['atMs', 'trigger', 'status', 'cacheReadTokens', 'costUsd', 'error'])
 
 const isNullableNumber = isNullable(isFiniteNumber)
+const isNullableString = isNullable(isString)
+const isOptionalString = isOptional(isString)
+const isNullableTimestamp = isNullable(isRenderableTimestamp)
+const isOptionalTimestamp = isOptional(isRenderableTimestamp)
+const isOptionalNullableTimestamp = isOptional(isNullableTimestamp)
+const isNullableNonNegativeNumber = isNullable(isNonNegativeNumber)
+const isOptionalNonNegativeNumber = isOptional(isNonNegativeNumber)
 const isStringArray = isArrayOf<string>(isString)
 
 function isUsageTotals(value: unknown): boolean {
@@ -48,8 +67,8 @@ function isLedger(value: unknown): boolean {
 
 function isAttribution(value: unknown): boolean {
   return isRecord(value) && KINDS.has(value.kind as string) && isString(value.label) && isString(value.confidence)
-    && isOptional(isString)(value.sectionName) && isOptional(isString)(value.sourcePlugin)
-    && isOptional(isString)(value.sourceKind)
+    && isOptionalString(value.sectionName) && isOptionalString(value.sourcePlugin)
+    && isOptionalString(value.sourceKind)
 }
 
 function isRisk(value: unknown): boolean {
@@ -66,8 +85,8 @@ function isPolicy(value: unknown): boolean {
   return isRecord(value) && MODES.has(value.mode as string) && isBoolean(value.preserveSuffixPrecedence)
     && isStringArray(value.approvedDynamicSections)
     && isArrayOf(isApprovalRule)(value.approvedSectionRules)
-    && isArrayOf(isRecord)(value.providerOverrides)
-    && isRecord(value.keepaliveConfig) && Object.values(value.keepaliveConfig).every(isFiniteNumber)
+    && isArrayOf(isValidProviderOverride)(value.providerOverrides)
+    && isValidKeepaliveConfig(value.keepaliveConfig)
 }
 
 function isHealth(value: unknown): boolean {
@@ -89,7 +108,8 @@ function isBlame(value: unknown): boolean {
   if (value === null) return true
   if (!isRecord(value)) return false
   const { culprit } = value
-  return isFiniteNumber(value.generation) && isFiniteNumber(value.nextBytes) && isFiniteNumber(value.previousBytes)
+  return isFiniteNumber(value.generation) && isFiniteNumber(value.previousGeneration)
+    && isFiniteNumber(value.nextBytes) && isFiniteNumber(value.previousBytes) && isNonNegativeNumber(value.matchingPrefixBytes)
     && isFiniteNumber(value.localPrefixMatchRatio) && isFiniteNumber(value.estimatedWastedTokens)
     && isNullableNumber(value.firstDifferenceByte) && isNullableNumber(value.providerHitRate)
     && isNullableNumber(value.estimatedWastedUsd) && isBoolean(value.sameRoute)
@@ -100,7 +120,7 @@ function isBlame(value: unknown): boolean {
 
 function isSection(value: unknown): boolean {
   return isRecord(value) && isString(value.name) && isSpan(value) && isFiniteNumber(value.originalIndex)
-    && ZONES.has(value.zone as string) && isRisk(value.risk) && isOptional(isString)(value.sourcePlugin)
+    && ZONES.has(value.zone as string) && isRisk(value.risk) && isOptionalString(value.sourcePlugin)
     && isArrayOf(isRecord)(value.variables)
 }
 
@@ -112,8 +132,8 @@ function isEconomics(value: unknown): boolean {
 function isEvaluation(value: unknown): boolean {
   return isRecord(value) && isBoolean(value.eligible) && (value.reason === null || isString(value.reason))
     && isBoolean(value.overtimeLocked) && CIRCUITS.has(value.circuitStatus as string)
-    && isFiniteNumber(value.consecutiveCount) && isNullableNumber(value.expiresAtMs)
-    && isNullableNumber(value.dueAtMs) && isEconomics(value.economics)
+    && isFiniteNumber(value.consecutiveCount) && isNullableTimestamp(value.expiresAtMs)
+    && isNullableTimestamp(value.dueAtMs) && isEconomics(value.economics)
 }
 
 function isProfile(value: unknown): boolean {
@@ -122,23 +142,48 @@ function isProfile(value: unknown): boolean {
 }
 
 function isLock(value: unknown): boolean {
-  return value === null || (isRecord(value) && isBoolean(value.enabled) && isOptional(isFiniteNumber)(value.expiresAtMs))
+  return value === null || (isRecord(value) && isBoolean(value.enabled) && isOptionalTimestamp(value.expiresAtMs))
+}
+
+function isProbeLogEntry(value: unknown): boolean {
+  return isRecord(value) && Object.keys(value).every(key => PROBE_LOG_FIELDS.has(key))
+    && isRenderableTimestamp(value.atMs)
+    && (value.trigger === 'auto' || value.trigger === 'manual')
+    && (value.status === 'success' || value.status === 'error' || value.status === 'aborted')
+    && isNullableNonNegativeNumber(value.cacheReadTokens) && isNullableNonNegativeNumber(value.costUsd)
+    && isNullableString(value.error)
+}
+
+const isProbeHistory = isOptional(isArrayOf(isProbeLogEntry, 8))
+
+function isBreakpoint(value: unknown): boolean {
+  return isRecord(value) && isString(value.name) && (value.target === 'tool' || value.target === 'system-section')
+}
+
+function isLatestUsage(value: unknown): boolean {
+  return value == null || (isRecord(value)
+    && isNonNegativeNumber(value.inputTokens) && isNonNegativeNumber(value.outputTokens)
+    && OPTIONAL_USAGE_FIELDS.every(key => isOptionalNonNegativeNumber(value[key]))
+    && Object.keys(value).every(key => key === 'inputTokens' || key === 'outputTokens' || OPTIONAL_USAGE_FIELDS.includes(key)))
 }
 
 function isSession(value: unknown): boolean {
-  return isRecord(value) && isString(value.sessionId) && value.sessionId.length > 0
-    && isNullable(isString)(value.provider) && isNullable(isString)(value.model)
+  if (!isRecord(value)) return false
+  const { sessionId, manualProbe, latestToolDrift } = value
+  return isString(sessionId) && sessionId.length > 0
+    && isNullableString(value.provider) && isNullableString(value.model)
     && isProfile(value.profile) && isNullableNumber(value.latestGeneration) && isBoolean(value.isGenerating)
     && isEvaluation(value.evaluation)
-    && isRecord(value.manualProbe) && isBoolean(value.manualProbe.eligible) && isString(value.manualProbe.reason)
-    && isEconomics(value.manualProbe.economics)
+    && isRecord(manualProbe) && isBoolean(manualProbe.eligible) && isString(manualProbe.reason)
+    && isEconomics(manualProbe.economics)
     && isLock(value.overtimeLock) && isLedger(value.ledger) && isBlame(value.latestBlame)
-    && (value.latestToolDrift === null || (isRecord(value.latestToolDrift) && isBoolean(value.latestToolDrift.hasDrift)
-      && isStringArray(value.latestToolDrift.added) && isStringArray(value.latestToolDrift.removed)
-      && isStringArray(value.latestToolDrift.changed)))
+    && (latestToolDrift === null || (isRecord(latestToolDrift) && isBoolean(latestToolDrift.hasDrift)
+      && isStringArray(latestToolDrift.added) && isStringArray(latestToolDrift.removed)
+      && isStringArray(latestToolDrift.changed)))
     && isArrayOf(isSection)(value.latestSections)
-    && isArrayOf((breakpoint) => isRecord(breakpoint) && isString(breakpoint.name) && isString(breakpoint.target))(value.latestBreakpoints)
-    && isNullable(isString)(value.lastProbeError) && isNullableNumber(value.lastProbeAtMs)
+    && isArrayOf(isBreakpoint)(value.latestBreakpoints)
+    && isNullableString(value.lastProbeError) && isNullableTimestamp(value.lastProbeAtMs)
+    && isProbeHistory(value.recentProbes) && isOptionalNullableTimestamp(value.lastTurnAtMs) && isLatestUsage(value.latestUsage)
 }
 
 export type SnapshotCheck =
@@ -146,18 +191,37 @@ export type SnapshotCheck =
   | { readonly kind: 'incompatible'; readonly version: unknown }
   | { readonly kind: 'invalid' }
 
-/** Full structural check of a v1 snapshot (everything the client reads). */
-export function isValidSnapshot(value: unknown): value is CachelineStateSnapshot {
+function isWireSnapshot(value: unknown): value is WireSnapshot {
   return isRecord(value) && value.version === 1
     && isString(value.hostInstanceId) && value.hostInstanceId.length > 0
-    && isFiniteNumber(value.revision) && isFiniteNumber(value.policyRevision) && isFiniteNumber(value.generatedAtMs)
+    && isFiniteNumber(value.revision) && isFiniteNumber(value.policyRevision) && isRenderableTimestamp(value.generatedAtMs)
     && isPolicy(value.policy) && isLedger(value.globalLedger)
     && isArrayOf(isHealth)(value.healthBoard) && isArrayOf(isSession)(value.sessions)
-    && isNullable(isString)(value.focusedSessionId)
+    && isNullableString(value.focusedSessionId)
+}
+
+/** Full structural check of a v1 snapshot with all presentation fields populated. */
+export function isValidSnapshot(value: unknown): value is CachelineStateSnapshot {
+  return isWireSnapshot(value) && value.sessions.every(session =>
+    session.recentProbes !== undefined && session.lastTurnAtMs !== undefined && session.latestUsage !== undefined)
 }
 
 export function checkSnapshot(value: unknown): SnapshotCheck {
   if (!isRecord(value) || !('version' in value)) return { kind: 'invalid' }
   if (value.version !== 1) return { kind: 'incompatible', version: value.version }
-  return isValidSnapshot(value) ? { kind: 'ok', snapshot: value } : { kind: 'invalid' }
+  if (!isWireSnapshot(value)) return { kind: 'invalid' }
+
+  // Early v1 hosts omit these additive fields. Preserve valid values sent by newer hosts.
+  return {
+    kind: 'ok',
+    snapshot: {
+      ...value,
+      sessions: value.sessions.map(session => ({
+        ...session,
+        recentProbes: session.recentProbes ?? [],
+        lastTurnAtMs: session.lastTurnAtMs ?? null,
+        latestUsage: session.latestUsage ?? null,
+      })),
+    },
+  }
 }

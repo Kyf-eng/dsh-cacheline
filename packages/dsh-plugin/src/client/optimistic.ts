@@ -50,6 +50,10 @@ type SetOvertimeLockAction = Extract<CachelineActionPayload, { readonly type: 's
 type ApproveAction = Extract<CachelineActionPayload, { readonly type: 'approve-dynamic-section' }>
 type RevokeAction = Extract<CachelineActionPayload, { readonly type: 'revoke-dynamic-section' }>
 
+/** Tuple-encoded, so `("a:b", "c")` and `("a", "b:c")` never share a key. */
+export const sectionActionKey = (sectionName: string, sourcePlugin: string | null | undefined): ActionKey =>
+  `dynamic-section:${JSON.stringify([sectionName, sourcePlugin ?? null])}`
+
 /**
  * Key used to dedupe in-flight actions and attribute errors. Approve/revoke of the same
  * section+contributor share a key so the latest intent supersedes the earlier one.
@@ -58,7 +62,7 @@ export function actionKeyOf(action: CachelineActionPayload): ActionKey {
   switch (action.type) {
     case 'approve-dynamic-section':
     case 'revoke-dynamic-section':
-      return `dynamic-section:${action.sectionName}:${action.sourcePlugin ?? ''}`
+      return sectionActionKey(action.sectionName, action.sourcePlugin)
     case 'undo-approval':
       return `undo-approval:${action.undoToken}`
     case 'set-overtime-lock':
@@ -75,18 +79,20 @@ export function actionKeyOf(action: CachelineActionPayload): ActionKey {
 /**
  * Overlays pending actions on the server snapshot. Never mutates `server`; returns
  * the same reference when nothing applies so consumers can bail out on identity.
+ * `offsetMs` maps a pending action's monotonic start onto the server clock.
  */
 export function applyOptimisticActions(
   server: CachelineStateSnapshot | null,
   pending: readonly PendingAction[],
+  offsetMs = 0,
 ): CachelineStateSnapshot | null {
   if (server === null || pending.length === 0) return server
   let view = server
-  for (const { payload } of pending) view = applyAction(view, payload)
+  for (const { payload, startedAtMs } of pending) view = applyAction(view, payload, startedAtMs + offsetMs)
   return view
 }
 
-function applyAction(state: CachelineStateSnapshot, action: CachelineActionPayload): CachelineStateSnapshot {
+function applyAction(state: CachelineStateSnapshot, action: CachelineActionPayload, nowMs: number): CachelineStateSnapshot {
   switch (action.type) {
     case 'set-mode':
       return state.policy.mode === action.mode ? state : withPolicy(state, { mode: action.mode })
@@ -99,7 +105,7 @@ function applyAction(state: CachelineStateSnapshot, action: CachelineActionPaylo
     case 'revoke-dynamic-section':
       return applyRevoke(state, action)
     case 'set-overtime-lock':
-      return applyOvertimeLock(state, action)
+      return applyOvertimeLock(state, action, nowMs)
     default:
       return state
   }
@@ -142,26 +148,27 @@ function applyRevoke(state: CachelineStateSnapshot, action: RevokeAction): Cache
   return remaining.length === rules.length ? state : withPolicy(state, rulesPatch(remaining))
 }
 
-function applyOvertimeLock(state: CachelineStateSnapshot, action: SetOvertimeLockAction): CachelineStateSnapshot {
+function applyOvertimeLock(state: CachelineStateSnapshot, action: SetOvertimeLockAction, nowMs: number): CachelineStateSnapshot {
   let changed = false
   const sessions = state.sessions.map((session) => {
     if (session.sessionId !== action.sessionId) return session
-    const next = withOvertimeLock(session, action)
+    const next = withOvertimeLock(session, action, nowMs)
     if (next !== session) changed = true
     return next
   })
   return changed ? { ...state, sessions } : state
 }
 
-function withOvertimeLock(session: SessionCachelineView, action: SetOvertimeLockAction): SessionCachelineView {
-  // Enabling installs the requested lock record so the UI reflects it immediately; the
-  // host replaces it with the authoritative record on the next snapshot. Disabling clears it.
-  const { enabled } = action
+function withOvertimeLock(session: SessionCachelineView, action: SetOvertimeLockAction, nowMs: number): SessionCachelineView {
+  // Enabling installs the requested lock record so the UI reflects it immediately; the host
+  // replaces it with the authoritative record (its own clock + `durationMs`). Disabling clears it.
+  const { enabled, durationMs } = action
+  const expiresAtMs = durationMs === undefined ? action.expiresAtMs : Math.round(nowMs + durationMs)
   const overtimeLock: SessionCachelineView['overtimeLock'] = !enabled
     ? null
-    : action.expiresAtMs === undefined
+    : expiresAtMs === undefined
       ? { enabled: true }
-      : { enabled: true, expiresAtMs: action.expiresAtMs }
+      : { enabled: true, expiresAtMs }
   const current = session.overtimeLock
   const lockUnchanged =
     overtimeLock === null

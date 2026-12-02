@@ -150,7 +150,7 @@ export function createCachelineStore(options: CachelineStoreOptions = {}): Cache
   }
 
   function withPending(base: CachelineClientState, pending: readonly PendingAction[]): CachelineClientState {
-    const view = replaceEqualDeep(base.view, applyOptimisticActions(base.server, pending))
+    const view = replaceEqualDeep(base.view, applyOptimisticActions(base.server, pending, clock.getOffsetMs()))
     return { ...base, pending, view }
   }
 
@@ -193,7 +193,7 @@ export function createCachelineStore(options: CachelineStoreOptions = {}): Cache
     if (admitted === null) return base
     clock.observeServerTime(snapshot.generatedAtMs)
     const server = replaceEqualDeep(admitted.server, snapshot)
-    const view = replaceEqualDeep(admitted.view, applyOptimisticActions(server, admitted.pending))
+    const view = replaceEqualDeep(admitted.view, applyOptimisticActions(server, admitted.pending, clock.getOffsetMs()))
     const linked = withLink(admitted, { lastError: null, everConnected: true })
     return { ...linked, server, view, lastEventAtMs: monoNow(), serverNowOffsetMs: clock.getOffsetMs() }
   }

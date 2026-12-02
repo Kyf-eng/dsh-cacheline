@@ -13,7 +13,7 @@ import type { ComponentType } from 'react'
 import * as primitives from './mocks/dsh-primitives.js'
 import { SEED } from '../scripts/seed-modules.mjs'
 import { BUNDLE_BUDGET_BYTES, checkClientBundle, checkCss } from '../scripts/check-client-bundle.mjs'
-import { scopeCssModule, scopeHash } from '../scripts/css-scope.mjs'
+import { scopeCssModule, scopeHash, splitSelectorList, walkCss } from '../scripts/css-scope.mjs'
 import type { CachelineInjectFace, CachelineSlotProps } from '../src/client/inject.js'
 import {
   BASE_MS,
@@ -32,6 +32,56 @@ import {
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const libBundle = path.join(pkgRoot, 'lib', 'client.js')
 const STYLE_SELECTOR = 'style[data-plugin="dsh-cacheline"][data-plugin-css="dsh-cacheline/client.css"]'
+
+/** Theme tokens verified in the installed DSH 0.2.2-rc.5 theme CSS (spec §0 / §2). */
+const VERIFIED_TOKENS = new Set([
+  '--dsw-alias-bg-layer-1',
+  '--dsw-alias-bg-module-platform',
+  '--dsw-alias-interactive-bg-hover',
+  '--dsw-alias-interactive-bg-active',
+  '--dsw-alias-border-l2',
+  '--dsw-alias-border-l3',
+  '--dsw-alias-border-l4',
+  '--dsw-alias-label-primary',
+  '--dsw-alias-label-secondary',
+  '--dsw-alias-label-tertiary',
+  '--dsw-alias-state-business-primary',
+  '--dsw-alias-state-business-tertiary',
+  '--dsw-alias-state-warn-label',
+  '--dsw-alias-state-warn-tertiary',
+  '--dsw-alias-state-error-primary',
+  '--dsw-alias-state-success-primary',
+  '--dsw-alias-state-success-tertiary',
+  '--dsw-font-xs-13',
+  '--dsw-font-family',
+  '--ds-font-family-code',
+  '--dsw-radius-md',
+  '--dsw-radius-sm',
+  '--dsw-focus-ring-width',
+  '--dsw-focus-ring-color',
+  // The rc.5 tooltip's own label color (dark tooltip in both themes).
+  '--dsw-alias-tooltip-label',
+  // DSH composer font scale, and the rc.5 outline button's inset-hairline color.
+  '--dsh-content-font-size-secondary',
+  '--dsh-content-font-delta-secondary',
+  '--dsh-button-outline-color',
+])
+
+/** The text of every `@container` block (prelude and body). */
+function containerBlocks(css: string): { prelude: string; body: string }[] {
+  const blocks: { prelude: string; body: string }[] = []
+  for (const match of css.matchAll(/@container[^{]*\{/g)) {
+    let depth = 1
+    let i = match.index! + match[0].length
+    while (depth > 0 && i < css.length) {
+      if (css[i] === '{') depth++
+      else if (css[i] === '}') depth--
+      i++
+    }
+    blocks.push({ prelude: match[0].slice(0, -1).trim(), body: css.slice(match.index! + match[0].length, i - 1) })
+  }
+  return blocks
+}
 
 let tmpDir = ''
 let code = ''
@@ -99,7 +149,43 @@ describe('build-client + check-client-bundle', () => {
     expect(report.requires).toContain('react')
     expect(code.startsWith('window.__ModuleLoader__.load({id:"dsh-cacheline",factory:function(require){\n')).toBe(true)
     // charset: utf8 keeps Chinese copy raw instead of \u escapes.
-    expect(code).toContain('前缀字节一致')
+    expect(code).toContain('前缀一致')
+    expect(code).toContain('已核算小计')
+  })
+
+  it('stays under the v2 soft cap (early warning; the 160 KB gate is unchanged)', () => {
+    const report = checkClientBundle(code)
+    expect(BUNDLE_BUDGET_BYTES).toBe(160_000)
+    expect(report.bytes).toBeLessThanOrEqual(156_000)
+  })
+
+  it('uses only verified DSH rc.5 tokens and the font shorthand correctly', () => {
+    const css = extractCss(code)
+    const tokens = [...new Set(css.match(/--(?:dsw|dsh|ds)-[\w-]+/g) ?? [])]
+    expect(tokens.length).toBeGreaterThan(15)
+    expect(tokens.filter((token) => !VERIFIED_TOKENS.has(token))).toEqual([])
+    expect(css).not.toMatch(/--dsw-alias-fill-l[12]|--dsw-alias-state-error-tertiary/)
+    // `--dsw-font-xs-13` is a `font` shorthand: never a font-size value or a calc() operand.
+    expect(css).not.toContain('font-size:var(--dsw-font-xs-13')
+    expect(css).not.toContain('calc(var(--dsw-font-xs-13')
+    expect(css).toContain('font:var(--dsw-font-xs-13, 13px/20px var(--dsw-font-family))')
+  })
+
+  it('has exactly one @container dshcl (min-width: 620px) block whose selectors are all scoped', () => {
+    const css = extractCss(code)
+    const blocks = containerBlocks(css)
+    expect(blocks.map((block) => block.prelude.replace(/\s+/g, ' '))).toEqual(['@container dshcl (min-width: 620px)'])
+    expect(css).toMatch(/container:dshcl ?\/ ?inline-size/)
+    const selectors: string[] = []
+    walkCss(blocks[0]!.body, { selector: (prelude: string) => (selectors.push(...splitSelectorList(prelude)), prelude) })
+    expect(selectors.length).toBeGreaterThan(20)
+    for (const selector of selectors) expect(selector).toMatch(/\.dshcl_[0-9a-f]{6}_/)
+    expect(checkCss(blocks[0]!.body).failures).toEqual([])
+  })
+
+  it('carries no core barrel code and none of the retired rc.5 primitives', () => {
+    expect(code).not.toContain('Deployment persona prefix')
+    for (const name of ['SegmentedControl', 'SegmentedTabs', 'DisclosureRow']) expect(code).not.toContain(name)
   })
 
   it('scopes every class and keyframes to dshcl_<6hex>_ and inlines the CSS literal exactly once', () => {
@@ -114,13 +200,11 @@ describe('build-client + check-client-bundle', () => {
     expect(css).not.toMatch(/(^|[^\w-])\.[a-z]{1,2}[{,:\s.[>]/)
     expect(css).not.toMatch(/:root|(^|[}\s,])(html|body)[\s{,.]/)
     expect(css).not.toMatch(/#[0-9a-f]{3,8}\b/i)
-    // Chart and focus-ring tokens always carry DSH fallbacks.
-    expect(css).toMatch(/var\(--dsw-alias-chart-system, ?var\(--dsw-alias-label-secondary\)\)/)
-    expect(css).toMatch(/var\(--dsw-alias-chart-tools, ?var\(--dsw-alias-brand-primary\)\)/)
-    expect(css).toMatch(/var\(--dsw-alias-chart-messages, ?var\(--dsw-alias-border-l3\)\)/)
-    expect(css).toMatch(/var\(--dsw-focus-ring-color, ?var\(--dsw-alias-brand-primary\)\)/)
-    expect(css).not.toMatch(/var\(--dsw-alias-chart-[a-z]+\)/)
-    expect(css).toContain('color-scheme:light dark')
+    // The focus ring falls back to the accent (not the near-black/white brand colour), and the drawer
+    // aliases every theme colour through `--cl-*`.
+    expect(css).toMatch(/var\(--dsw-focus-ring-color, ?var\(--dsw-alias-state-business-primary\)\)/)
+    expect(css).not.toMatch(/--dsw-alias-(chart|brand)-/)
+    expect(css).toMatch(/--cl-acc:var\(--dsw-alias-state-business-primary\)/)
     const literal = JSON.stringify(css)
     expect(code.split(literal).length - 1).toBe(1)
     expect(code.match(/var __dshclCss=/g)).toHaveLength(1)
@@ -141,6 +225,16 @@ describe('build-client + check-client-bundle', () => {
       .toMatch(/unscoped @keyframes spin[\s\S]*unscoped keyframes "spin"/)
     expect(checkClientBundle('window.__ModuleLoader__.load({id:"dsh-cacheline",factory:function(require){\nrequire(x)\n}});').failures.join('\n'))
       .toMatch(/non-literal require/)
+  })
+
+  it('rejects unscoped selectors inside @container and @media, and hex colours inside color-mix()', () => {
+    expect(checkCss('@container dshcl (min-width:620px){.dshcl_abcdef_x{gap:1px}.a{gap:2px}}').failures.join('\n'))
+      .toMatch(/unscoped class selector\(s\) \.a/)
+    expect(checkCss('@container dshcl (min-width:620px){div{gap:2px}}').failures.join('\n')).toMatch(/does not target a dshcl_ class/)
+    expect(checkCss('@media (prefers-reduced-motion:no-preference){.b{transition:none}}').failures.join('\n')).toMatch(/unscoped class/)
+    expect(checkCss('@media (hover:hover){:root{--x:1}}').failures.join('\n')).toMatch(/:root|does not target/)
+    expect(checkCss('.dshcl_abcdef_x{color:color-mix(in srgb,#ff0000 50%,var(--dsw-alias-label-primary))}').failures.join('\n')).toMatch(/hex/)
+    expect(checkCss('@container dshcl (min-width:620px){.dshcl_abcdef_x{gap:2px}}').failures).toEqual([])
   })
 
   it('scopes CSS modules deterministically without touching values, strings or attributes', () => {

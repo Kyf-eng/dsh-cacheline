@@ -1,4 +1,5 @@
-import type { CachelineActionPayload, CachelineStateSnapshot, SessionCachelineView } from '../shared/protocol.js'
+import type { CachelineActionPayload, CachelineActionResponse, CachelineStateSnapshot, SessionCachelineView } from '../shared/protocol.js'
+import { INVALID_APPROVAL_UNDO, MAX_APPROVAL_UNDOS, requiresSectionReview, sectionApprovalBlock } from './approvals.js'
 import type { DshCommandDefinition, DshCommandResult } from './dsh-types.js'
 import type { CachelineHostRuntime } from './runtime.js'
 
@@ -9,7 +10,7 @@ const HELP = [
   '/cacheline unlock — release Overtime Lock',
   '/cacheline mode <observe|safe|approved> — switch the prompt compiler mode',
   '/cacheline approve <sectionName> — approve a dynamic section override',
-  '/cacheline undo <sectionName> — revoke a dynamic section override',
+  '/cacheline undo <sectionName> — undo or revoke a dynamic section override',
   '/cacheline board — show the top contributors by cache health',
   '/cacheline ping — run a bounded keepalive probe',
   '/cacheline reset [session|all] — clear ledger records (default session)',
@@ -124,10 +125,12 @@ async function runAction(
   signal: AbortSignal,
   payload: CachelineActionPayload,
   message: string,
+  onCommit?: (result: CachelineActionResponse) => void,
 ): Promise<DshCommandResult> {
   if (signal.aborted) return CANCELLED
   try {
     const result = await runtime.handleAction(payload, signal)
+    if (result.ok) onCommit?.(result)
     if (signal.aborted) return CANCELLED
     return result.ok
       ? success(result.message ?? message)
@@ -139,6 +142,59 @@ async function runAction(
 }
 
 export function createCachelineCommand(runtime: CachelineHostRuntime): DshCommandDefinition {
+  const undoTokens = new Map<string, string>()
+
+  function approve(sessionId: string, sectionName: string, signal: AbortSignal): DshCommandResult | Promise<DshCommandResult> {
+    const sections = runtime.getLiveSectionCandidates(sessionId, sectionName)
+    if (!sections.length) return { kind: 'error', text: `No live section named ${sectionName} in this session.` }
+    const contributors = new Set(sections.map(section => section.sourcePlugin ?? null))
+    if (contributors.size > 1) {
+      return { kind: 'error', text: 'Multiple contributors share this section name. Approve the specific contributor in the Cacheline drawer.' }
+    }
+    const blocked = sectionApprovalBlock(sections)
+    if (blocked) return { kind: 'error', text: blocked }
+
+    const { approvedSectionRules } = runtime.getSnapshot(sessionId).policy
+    if (sections.some(section => requiresSectionReview(section, approvedSectionRules))) {
+      const risks = new Set(sections.map(({ risk }) => `${risk.level} risk (${risk.reasons.map(({ code }) => code).join(', ')})`))
+      return { kind: 'error', text: `${sectionName} requires review for ${[...risks].join(', ')}. Review and confirm in the Cacheline drawer.` }
+    }
+
+    const sourcePlugin = sections[0]!.sourcePlugin ?? null
+    const reviewedRiskReasons = [...new Set(sections.flatMap(section => section.risk.reasons.map(({ code }) => code)))]
+    return runAction(runtime, signal, {
+      type: 'approve-dynamic-section', sessionId, sectionName, sourcePlugin, reviewedRiskLevel: 'low', reviewedRiskReasons,
+    }, `Approved override for ${sectionName}.`, ({ undoToken }) => {
+      if (undoToken === undefined) return
+      const key = JSON.stringify([sessionId, sectionName])
+      undoTokens.delete(key)
+      undoTokens.set(key, undoToken)
+      if (undoTokens.size > MAX_APPROVAL_UNDOS) undoTokens.delete(undoTokens.keys().next().value!)
+    })
+  }
+
+  async function undo(sessionId: string, sectionName: string, signal: AbortSignal): Promise<DshCommandResult> {
+    const key = JSON.stringify([sessionId, sectionName])
+    const token = undoTokens.get(key)
+    if (token !== undefined) {
+      const clearToken = () => { if (undoTokens.get(key) === token) undoTokens.delete(key) }
+      const result = await runAction(runtime, signal, { type: 'undo-approval', undoToken: token },
+        `Undid approval for ${sectionName}.`, clearToken)
+      if (result.kind !== 'error' || result.text !== INVALID_APPROVAL_UNDO) return result
+      clearToken()
+    }
+
+    const rules = runtime.getSnapshot(sessionId).policy.approvedSectionRules.filter(rule => rule.sectionName === sectionName)
+    if (!rules.length) return { kind: 'error', text: `No approval found for ${sectionName}.` }
+    const contributors = new Set(rules.map(rule => rule.sourcePlugin ?? null))
+    if (contributors.size > 1) {
+      return { kind: 'error', text: 'Multiple contributors have approvals for this section. Revoke the specific contributor in the Cacheline drawer.' }
+    }
+    return runAction(runtime, signal, {
+      type: 'revoke-dynamic-section', sectionName, sourcePlugin: rules[0]!.sourcePlugin ?? null,
+    }, `Revoked override for ${sectionName}.`)
+  }
+
   return {
     definitionId: 'dsh-cacheline',
     name: 'cacheline',
@@ -159,16 +215,11 @@ export function createCachelineCommand(runtime: CachelineHostRuntime): DshComman
         case 'xray':
           return argument ? usage('xray') : success(formatXray(runtime.getSnapshot(sessionId).sessions[0]))
         case 'lock': {
-          let expiresAtMs: number | undefined
-          if (argument) {
-            const minutes = Number(argument)
-            if (!Number.isFinite(minutes) || minutes <= 0) return usage('lock [positive minutes]')
-            const now = runtime.getSnapshot(sessionId).generatedAtMs
-            expiresAtMs = now + minutes * 60_000
-            if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) return usage('lock [positive minutes]')
+          const durationMs = argument ? Number(argument) * 60_000 : undefined
+          if (durationMs !== undefined && (!Number.isFinite(durationMs) || durationMs <= 0)) {
+            return usage('lock [positive minutes]')
           }
-          const lock = { type: 'set-overtime-lock', sessionId, enabled: true } as const
-          return runAction(runtime, signal, expiresAtMs === undefined ? lock : { ...lock, expiresAtMs }, 'Overtime Lock engaged.')
+          return runAction(runtime, signal, { type: 'set-overtime-lock', sessionId, enabled: true, durationMs }, 'Overtime Lock engaged.')
         }
         case 'unlock':
           if (argument) return usage('unlock')
@@ -179,15 +230,9 @@ export function createCachelineCommand(runtime: CachelineHostRuntime): DshComman
           return runAction(runtime, signal, { type: 'set-mode', mode }, `Linker mode set to ${mode}.`)
         }
         case 'approve':
-        case 'undo': {
-          if (!argument) return usage(`${subcommand} <sectionName>`)
-          const approved = subcommand === 'approve'
-          const payload: CachelineActionPayload = approved
-            ? { type: 'approve-dynamic-section', sectionName: argument, sessionId }
-            : { type: 'revoke-dynamic-section', sectionName: argument }
-          const message = approved ? `Approved override for ${argument}.` : `Revoked override for ${argument}.`
-          return runAction(runtime, signal, payload, message)
-        }
+          return argument ? approve(sessionId, argument, signal) : usage('approve <sectionName>')
+        case 'undo':
+          return argument ? undo(sessionId, argument, signal) : usage('undo <sectionName>')
         case 'board':
           return argument ? usage('board') : success(formatBoard(runtime.getSnapshot().healthBoard))
         case 'ping':

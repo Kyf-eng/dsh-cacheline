@@ -4,6 +4,7 @@ import type {
   Attribution,
   BlameReport,
   ContributorHealth,
+  ExplicitBreakpoint,
   KeepaliveConfig,
   LedgerSummary,
   ManualProbeEvaluation,
@@ -12,6 +13,7 @@ import type {
   SectionRiskLevel,
   SectionRiskReasonCode,
   SessionEvaluation,
+  TokenUsage,
   XRaySegment,
   XRaySegmentStatus,
 } from '@dsh-cacheline/core'
@@ -19,6 +21,7 @@ import type {
   CachelinePolicyView,
   CachelineStateSnapshot,
   SessionCachelineView,
+  SessionProbeLogEntry,
   SessionSectionView,
 } from '../src/shared/protocol.js'
 import { en } from '../src/client/locales.js'
@@ -132,7 +135,7 @@ export function segment(
   status: XRaySegmentStatus,
   attr: Attribution = attribution('section', `s${startByte}`),
 ): XRaySegment {
-  return { startByte, endByte, status, attribution: attr, estimatedTokens: Math.round((endByte - startByte) / 4) }
+  return { startByte, endByte, status, attribution: attr, estimatedTokens: Math.ceil((endByte - startByte) / 4) }
 }
 
 /** Metadata-only section view, exactly as the host serializes `latestSections` (no text). */
@@ -154,6 +157,42 @@ export function makeSection(
     endByte: originalIndex * 100 + 80,
     ...(sourcePlugin === undefined ? {} : { sourcePlugin }),
   }
+}
+
+/** A section view positioned at explicit system-text offsets (comparable with blame segments). */
+export function sectionAt(
+  name: string,
+  startByte: number,
+  endByte: number,
+  zone: PromptZone = 'static-prefix',
+  level: SectionRiskLevel = 'low',
+  codes: readonly SectionRiskReasonCode[] = [],
+  sourcePlugin?: string,
+): SessionSectionView {
+  return { ...makeSection(name, zone, level, codes, 0, sourcePlugin), startByte, endByte }
+}
+
+/** Provider-reported usage of one turn (uncached input, cache reads and writes are separate buckets). */
+export function makeUsage(patch: Partial<TokenUsage> = {}): TokenUsage {
+  return { inputTokens: 1_000, outputTokens: 100, cacheReadTokens: 9_000, cacheWriteTokens: 0, ...patch }
+}
+
+export function makeProbe(patch: Partial<SessionProbeLogEntry> = {}): SessionProbeLogEntry {
+  return { atMs: BASE_MS, trigger: 'auto', status: 'success', cacheReadTokens: 39_720, costUsd: 0.012, error: null, ...patch }
+}
+
+/** A planned breakpoint as the host serializes it; `endByte` only applies to system sections. */
+export function makeBreakpoint(target: 'tool' | 'system-section', name: string, endByte = 0, index = 0): ExplicitBreakpoint {
+  const cache_control = { type: 'ephemeral' } as const
+  return target === 'tool'
+    ? { target, index, name, cache_control }
+    : { target, index, name, endByte, cache_control }
+}
+
+/** A comparison made of `segments` only (byte totals follow the segments). */
+export function blameOf(segments: readonly XRaySegment[], patch: Partial<BlameReport> = {}): BlameReport {
+  const nextBytes = segments.at(-1)?.endByte ?? 0
+  return makeBlame({ segments, nextBytes, previousBytes: nextBytes, ...patch })
 }
 
 export const ENV_ATTRIBUTION = attribution('section', 'env', { confidence: 'section-name-only', risk: 'medium' })
@@ -207,6 +246,9 @@ export function makeSession(patch: Partial<SessionCachelineView> = {}): SessionC
     latestBreakpoints: [],
     lastProbeError: null,
     lastProbeAtMs: null,
+    recentProbes: [],
+    lastTurnAtMs: null,
+    latestUsage: null,
     ...patch,
   }
 }
