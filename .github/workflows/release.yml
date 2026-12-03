@@ -12,6 +12,7 @@ on:
         type: string
 
 permissions:
+  actions: write
   contents: write
   id-token: write
 
@@ -77,3 +78,7 @@ jobs:
           else
             gh release create "$TAG" "$TGZ" --generate-notes
           fi
+      - name: Refresh GitHub Pages plugin market index on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run market.yml --ref main || true

@@ -10,7 +10,7 @@
     "build": "pnpm -r build",
     "build:market": "node scripts/build-market.mjs",
     "test": "pnpm -r test",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm --filter @dsh-cacheline/core build && pnpm -r typecheck",
     "clean": "pnpm -r clean"
   },
   "devDependencies": {
