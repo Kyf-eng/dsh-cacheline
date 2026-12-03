@@ -8,6 +8,8 @@
 
 `@kyf-eng/dsh-cacheline` 原生接入 DSH，从**发送前整理提示词、逐字节透视抓内鬼、算清账防反亏续期**三头同时解决，绝不编造虚假命中率与省钱数字，也绝不擅自挪动高风险指令。
 
+![前缀透视定位首个差异、一键批准后移恢复高命中与防反亏静默保活演示](https://raw.githubusercontent.com/Kyf-eng/dsh-cacheline/main/docs/media/demo.gif)
+
 ---
 
 ## 安装

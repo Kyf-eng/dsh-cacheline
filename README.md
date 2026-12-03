@@ -8,6 +8,8 @@ When multiple plugins run together in DeepSeek Harness, a single timestamp, dyna
 
 `@kyf-eng/dsh-cacheline` fixes both problems natively inside DSH with strict semantic safety rails and zero fabricated metrics.
 
+![Prefix X-ray blame, one-click move to end, and silent keepalive in DSH Cacheline](https://raw.githubusercontent.com/Kyf-eng/dsh-cacheline/main/docs/media/demo.gif)
+
 ---
 
 ## Installation
