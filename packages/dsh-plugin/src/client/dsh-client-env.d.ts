@@ -141,6 +141,8 @@ declare module '@deepseek-ai/dsh-client-ui-primitives' {
     side?: 'top' | 'right' | 'bottom' | 'left'
     align?: 'start' | 'center' | 'end'
     delayMs?: number
+    /** Caps the bubble's width in px (it is `width: max-content` up to 50vw otherwise). */
+    maxWidth?: number
     portal?: boolean
     openOnClick?: boolean
     onlyWhenClipped?: boolean

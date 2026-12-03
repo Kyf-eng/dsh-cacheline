@@ -2,7 +2,7 @@
 /** @jsx h */
 /** @jsxFrag Fragment */
 import { Fragment, h } from '../jsx.js'
-import { useId, useMemo, type CSSProperties } from 'react'
+import { useMemo, type CSSProperties } from 'react'
 import type { ContributorHealth } from '@dsh-cacheline/core'
 import { Checkbox, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
@@ -11,7 +11,7 @@ import type { Formatter } from '../../format.js'
 import type { CachelineSessionActions } from '../../inject.js'
 import { HEALTH_GRADES, selectHealthRows, summarizeHealth, type HealthReason } from '../../selectors.js'
 import type { HealthKindFilter, HealthSortField } from '../../ui-store.js'
-import { Empty, Seg } from '../ui.js'
+import { Empty, infoTip, Seg } from '../ui.js'
 import css from '../XRayDrawer.module.css'
 
 const KINDS: readonly HealthKindFilter[] = ['all', 'section', 'tool', 'message']
@@ -42,7 +42,6 @@ function reasonText(reason: HealthReason, t: Translate, fmt: Formatter): string 
 }
 
 export function HealthBoardTab({ board, policy, sort, desc, kind, hideA, actions, onDrillIn, t, fmt }: HealthBoardTabProps) {
-  const ids = useId()
   const rows = useMemo(() => selectHealthRows(board, { sort, desc, kind, hideA }, policy), [board, sort, desc, kind, hideA, policy])
   const overview = useMemo(() => summarizeHealth(board), [board])
   const { counts } = overview
@@ -55,10 +54,12 @@ export function HealthBoardTab({ board, policy, sort, desc, kind, hideA, actions
 
   return (
     <>
-      <section className={css.sec} aria-labelledby={`${ids}-hb`}>
-        <h3 id={`${ids}-hb`}>{t('hb.title')}</h3>
-        <p className={css.hint} role="note">{t('hb.note')}</p>
-      </section>
+      <div className={css.head}>
+        <h3>{t('hb.title')}</h3>
+        {infoTip(t, t('hb.title'), t('hb.note'))}
+        {/* The board is global whatever session the picker shows; that scope stays visible. */}
+        <Tag tone="quiet">{t('led.scope.global')}</Tag>
+      </div>
       {board.length === 0 ? (
         <Empty title={t('hb.empty')} sub={t('hb.emptySub')} />
       ) : (
@@ -135,7 +136,7 @@ export function HealthBoardTab({ board, policy, sort, desc, kind, hideA, actions
                 <div key={key} role="row" className={css.hrow}>
                   <span role="cell" className={css.score}>
                     <span className={css.badge} data-g={grade} role="img" aria-label={t('hb.lg', { grade })}>{grade}</span>
-                    <span className={`${css.num} ${css.meta}`} title={t('hb.scoreTip')}>{score}</span>
+                    <span className={`${css.num} ${css.meta}`}>{score}</span>
                   </span>
                   <span role="cell" className={css.item}>
                     <span className={css.nm}>

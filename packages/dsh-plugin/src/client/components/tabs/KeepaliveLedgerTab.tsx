@@ -21,7 +21,7 @@ import {
 } from '../../selectors.js'
 import type { LedgerScope, LockMemo } from '../../ui-store.js'
 import { Countdown } from '../Countdown.js'
-import { busyIcon, Seg, sessionLabel } from '../ui.js'
+import { busyIcon, infoTip, Seg, sessionLabel } from '../ui.js'
 import css from '../XRayDrawer.module.css'
 
 export interface KeepaliveLedgerTabProps {
@@ -53,53 +53,47 @@ function TtlCard({ session, policy, useClock, t, fmt }: Pick<Props, 'session' | 
   const view = deriveTtlView(session, policy)
   const { state, ttlMs, keeping, blocked } = view
   const threshold = expiringThresholdMs(ttlMs, policy.keepaliveConfig.keepaliveLeadMs)
-  const why = blocked === null ? '' : t(`why.${blocked}`)
+  // "No request yet" is the drawer's live status; the card does not repeat it.
+  const why = blocked === null || blocked === 'no-snapshot' ? '' : t(`why.${blocked}`)
   const note = (expired: boolean) => {
     // Only a kept-warm cache that still won't renew is a warning; an unknown TTL first needs one.
     const warn = !expired && state !== 'unknown' && keeping && blocked !== null
-    return (
-      <span className={warn ? css.warn : undefined}>
-        {expired ? t('ka.h.expired')
-          : state === 'unknown' ? t('ka.h.unknown')
-            : warn ? t('ka.h.blocked', { reason: why })
-              : keeping ? t(state === 'opaque' ? 'ka.h.opaqueOn' : 'ka.h.auto')
-                : state === 'opaque' && blocked === 'auto-disabled' ? t('ka.h.opaque')
-                  : t('ka.h.idle', { reason: why })}
-      </span>
-    )
+    // Not kept warm: the tag says so and this line is only the reason (an opaque cache has its info tip).
+    const text = expired ? t('ka.h.expired')
+      : state === 'unknown' ? t('ka.h.unknown')
+        : warn ? t('ka.h.blocked', { reason: why })
+          : keeping ? t(state === 'opaque' ? 'ka.h.opaqueOn' : 'ka.h.auto')
+            : state === 'opaque' && blocked === 'auto-disabled' ? '' : why
+    return text ? <span className={warn ? css.warn : undefined}>{text}</span> : null
   }
+  const facts = [
+    session.lastTurnAtMs !== null && t('ka.last', { time: fmt.clockTime(session.lastTurnAtMs) }),
+    ttlMs !== null && view.source !== null && t('ka.src', { ttl: fmt.duration(ttlMs), source: t(`ka.src.${view.source}`) }),
+  ].filter(Boolean).join(' · ')
   const timed = (render: (remainingMs: number) => ReactNode) =>
     <Countdown useClock={useClock} targetMs={view.expiresAtMs}>{(remainingMs) => render(remainingMs ?? 0)}</Countdown>
   return (
     <section className={`${css.card} ${css.ttl}`} aria-label={t('ka.ttl')}>
-      <div className={css.ttlHead}>
-        <div>
-          <div className={css.lab}><span>{t('ka.ttl')}</span></div>
-          {state === 'timed' ? timed((remainingMs) => (remainingMs > 0
-            ? <span className={`${css.val} ${css.num}`} role="timer">{fmt.countdown(remainingMs)}</span>
-            : <span className={css.val} data-text="">{t('ka.expired')}</span>))
-            : state === 'opaque'
-              ? <span className={css.val} data-text="">{t('pill.opaque')}</span>
-              : <span className={`${css.val} ${css.num}`} data-empty="">—</span>}
-        </div>
-        <div className={css.ttlSide}>
-          <Tag tone={keeping ? 'info' : 'quiet'}>{t(keeping ? 'ka.on' : 'ka.off')}</Tag>
-          <span className={css.meta}>
-            {ttlMs !== null && view.source !== null
-              ? t('ka.src', { ttl: fmt.duration(ttlMs), source: t(`ka.src.${view.source}`) })
-              : t('ka.ttlUnknown')}
-          </span>
-        </div>
+      <div className={css.lab}>
+        {t('ka.ttl')}
+        {state === 'opaque' && !keeping && infoTip(t, t('pill.opaque'), t('ka.h.opaque'))}
+        <Tag tone={keeping ? 'info' : 'quiet'}>{t(keeping ? 'ka.on' : 'ka.off')}</Tag>
       </div>
+      {state === 'timed' ? timed((remainingMs) => (remainingMs > 0
+        ? <span className={`${css.val} ${css.num}`} role="timer">{fmt.countdown(remainingMs)}</span>
+        : <span className={css.val} data-text="">{t('ka.expired')}</span>))
+        : state === 'none'
+          ? <span className={`${css.val} ${css.num}`} data-empty="">—</span>
+          : <span className={css.val} data-text="">{t(state === 'opaque' ? 'pill.opaque' : 'pill.unknownTtl')}</span>}
       {state === 'timed' && ttlMs !== null && ttlMs > 0 ? timed((remainingMs) => (
         <div className={css.bar} data-tone={remainingMs <= threshold ? 'warn' : undefined}>
           <i style={{ width: `${clamp01(remainingMs / ttlMs) * 100}%` }} />
         </div>
       )) : <div className={css.bar} />}
-      <div className={css.ttlFoot}>
-        <span>{session.lastTurnAtMs === null ? t('why.no-snapshot') : t('ka.last', { time: fmt.clockTime(session.lastTurnAtMs) })}</span>
+      <p className={css.note}>
         {state === 'timed' ? timed((remainingMs) => note(remainingMs <= 0)) : note(false)}
-      </div>
+        {facts && <span className={css.meta}>{facts}</span>}
+      </p>
     </section>
   )
 }
@@ -117,7 +111,7 @@ function LockSection({ session, lockMemo, lastLockPreset, pendingKeys, useClock,
   const label = (preset: LockPreset): string => (preset === 'inf' ? t('ka.inf') : fmt.duration(LOCK_PRESETS[preset]!))
   const title = t('ka.lock')
   let status
-  if (!locked) status = t(view.expired ? 'ka.ls.expired' : 'ka.ls.off')
+  if (!locked) status = t('ka.ls.expired')
   else if (view.expiresAtMs === null) status = t('ka.ls.inf')
   else {
     status = (
@@ -131,13 +125,13 @@ function LockSection({ session, lockMemo, lastLockPreset, pendingKeys, useClock,
       <div className={css.head}>
         {/* The visible heading is the switch's label; DSH `Switch` renders `label` as its name only. */}
         <h3 id={`${ids}-lock`}>{title}</h3>
+        {infoTip(t, title, t('ka.lockHint'))}
         <Switch
           label={title}
           checked={locked}
           onChange={(on) => void (on ? actions.setLockPreset(lastLockPreset) : actions.setOvertimeLock(false))}
         />
       </div>
-      <p className={css.hint}>{t('ka.lockHint')}</p>
       <Seg
         label={t('ka.dur')}
         layout="grid2"
@@ -149,13 +143,16 @@ function LockSection({ session, lockMemo, lastLockPreset, pendingKeys, useClock,
           if (result.ok) announce(t('ka.renewed', { duration: label(preset) }))
         })}
       />
-      <p className={css.status}>
-        <i className={css.dot} data-s={!locked ? 'off' : view.blockedReason === null ? 'acc' : 'warn'} aria-hidden="true" />
-        {status}
-        {view.blockedReason !== null && (
-          <span className={css.warn}>{t('ka.ls.blocked', { reason: t(`why.${view.blockedReason}`) })}</span>
-        )}
-      </p>
+      {/* Off is the switch's own state; the line only appears with something to add. */}
+      {(locked || view.expired) && (
+        <p className={css.status}>
+          <i className={css.dot} data-s={!locked ? 'off' : view.blockedReason === null ? 'acc' : 'warn'} aria-hidden="true" />
+          {status}
+          {view.blockedReason !== null && (
+            <span className={css.warn}>{t('ka.ls.blocked', { reason: t(`why.${view.blockedReason}`) })}</span>
+          )}
+        </p>
+      )}
     </section>
   )
 }
@@ -172,7 +169,7 @@ function ProbeSection({ session, policy, pendingKeys, actions, t, fmt }: Pick<Pr
   return (
     <section className={css.sec} aria-labelledby={`${ids}-probe`}>
       <h3 id={`${ids}-probe`}>{t('ka.probe')}</h3>
-      <div>
+      <div className={css.tbl}>
         <div className={css.line}>
           <div>
             <span className={css.pips} aria-hidden="true">
@@ -180,7 +177,8 @@ function ProbeSection({ session, policy, pendingKeys, actions, t, fmt }: Pick<Pr
             </span>
             <span>{t('ka.count', { count: fmt.integer(evaluation.consecutiveCount), max: fmt.integer(max) })}</span>
             {!probe.eligible && probe.reason !== 'allowed' ? (
-              <span id={reasonId} className={css.warn}>{t(`why.${probe.reason}`)}</span>
+              // "No request yet" is an empty state, not a warning.
+              <span id={reasonId} className={probe.reason === 'no-snapshot' ? css.meta : css.warn}>{t(`why.${probe.reason}`)}</span>
             ) : cost !== null && <span className={css.meta}>{t('ka.cost', { amount: fmt.usd(cost) })}</span>}
           </div>
           <Button
@@ -197,8 +195,8 @@ function ProbeSection({ session, policy, pendingKeys, actions, t, fmt }: Pick<Pr
         </div>
         <div className={css.line}>
           <div>
-            <span>{t('ka.circuit')}</span>
-            <span className={css.meta}>{t('ka.circuitHint')}</span>
+            {t('ka.circuit')}
+            {infoTip(t, t('ka.circuit'), t('ka.circuitHint'))}
           </div>
           <div>
             <Tag tone={status === 'closed' ? 'success' : 'warning'}>{t(`ka.circuit.${status}`)}</Tag>
@@ -217,10 +215,9 @@ function ProbeSection({ session, policy, pendingKeys, actions, t, fmt }: Pick<Pr
           </div>
         </div>
       </div>
-      <p className={css.meta}>{t('ka.log')}</p>
-      {session.recentProbes.length === 0 ? (
-        <p className={css.hint}>{t('ka.noLog')}</p>
-      ) : (
+      {/* One quiet line: the label when there is a log, or the empty state in its place. */}
+      <p className={css.meta}>{t(session.recentProbes.length === 0 ? 'ka.noLog' : 'ka.log')}</p>
+      {session.recentProbes.length > 0 && (
         <ul aria-label={t('ka.log')}>
           {session.recentProbes.slice(0, 6).map((probe, index) => {
             const text = probe.status === 'success'
@@ -265,6 +262,7 @@ function UsageRow({ label, usage, t, fmt }: { readonly label: string; readonly u
 function LedgerSection({ ledger, ledgerScope, actions, t, fmt }: Pick<Props, 'ledgerScope' | 'actions' | 't' | 'fmt'> & { readonly ledger: LedgerSummary }) {
   const ids = useId()
   const net = ledger.netSavingsUsd
+  const head = t(net === null ? 'led.netPartial' : 'led.net')
   // Signed contributions to net savings: a cache write cheaper than input (or a read dearer than it)
   // flips the sign, and sign, tone and bar all follow the value.
   const parts = [
@@ -293,7 +291,10 @@ function LedgerSection({ ledger, ledgerScope, actions, t, fmt }: Pick<Props, 'le
       </div>
       <div className={`${css.card} ${css.ledger}`}>
         <div>
-          <div className={css.lab}><span>{t(net === null ? 'led.netPartial' : 'led.net')}</span></div>
+          <div className={css.lab}>
+            {head}
+            {infoTip(t, head, t('led.netFoot'))}
+          </div>
           <span className={`${css.val} ${css.num}`} data-partial={net === null ? '' : undefined}>
             {fmt.usd(net ?? ledger.accountedNetSavingsUsd)}
           </span>
@@ -303,7 +304,6 @@ function LedgerSection({ ledger, ledgerScope, actions, t, fmt }: Pick<Props, 'le
               <ul className={css.list}>{gaps.map((text) => <li key={text}>{text}</li>)}</ul>
             </div>
           )}
-          <p className={css.foot}>{t('led.netFoot')}</p>
         </div>
         <div>
           {parts.map(([key, value]) => (

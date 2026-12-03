@@ -115,7 +115,9 @@ export function Tooltip(props: {
   label: ReactNode | (() => ReactNode)
   side?: string
   delayMs?: number
+  maxWidth?: number
   portal?: boolean
+  openOnClick?: boolean
   disabled?: boolean
   children: ReactElement
 }) {
@@ -123,7 +125,15 @@ export function Tooltip(props: {
   return (
     <>
       {props.children}
-      <span hidden data-mock-tooltip="" data-portal={String(props.portal === true)} data-side={props.side} data-delay={props.delayMs}>
+      <span
+        hidden
+        data-mock-tooltip=""
+        data-portal={String(props.portal === true)}
+        data-side={props.side}
+        data-delay={props.delayMs}
+        data-click={props.openOnClick ? '' : undefined}
+        data-max={props.maxWidth}
+      >
         {label}
       </span>
     </>

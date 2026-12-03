@@ -35,7 +35,7 @@ import {
   type StripCell,
 } from '../../selectors.js'
 import type { ActiveMode, LastApprovalInfo, SectionSelection } from '../../ui-store.js'
-import { busyIcon, Empty, LabeledSwitch, riskTone, Seg, useFocusTarget, type FocusRequest, type FocusTarget } from '../ui.js'
+import { busyIcon, Empty, infoTip, LabeledSwitch, riskTone, Seg, useFocusTarget, type FocusRequest, type FocusTarget } from '../ui.js'
 import { XRayBar } from '../XRayBar.js'
 import css from '../XRayDrawer.module.css'
 
@@ -92,10 +92,12 @@ interface Confirm {
 
 function HitStat(props: {
   readonly title: string
+  /** Where the number comes from; always visible, so a local estimate never reads as billing. */
   readonly tag: string
+  readonly tip?: ReactNode
   readonly ratio: number | null
   readonly note: string
-  readonly foot: string
+  readonly side?: string | false
   readonly tone?: 'mute'
   readonly fmt: Formatter
 }) {
@@ -103,8 +105,9 @@ function HitStat(props: {
   return (
     <div className={css.stat}>
       <div className={css.lab}>
-        <span>{props.title}</span>
-        <small>{props.tag}</small>
+        {props.title}
+        {props.tip}
+        <Tag tone="quiet">{props.tag}</Tag>
       </div>
       <span className={`${css.val} ${css.num}`} data-empty={ratio === null || undefined}>
         {ratio === null ? '—' : <>{props.fmt.percent(ratio, 1)}<small>%</small></>}
@@ -112,8 +115,10 @@ function HitStat(props: {
       <div className={css.bar} data-tone={props.tone}>
         <i style={{ width: `${(ratio ?? 0) * 100}%` }} />
       </div>
-      <p className={css.note}>{props.note}</p>
-      <p className={css.foot}>{props.foot}</p>
+      <p className={css.note}>
+        {props.note}
+        {props.side && <span className={css.meta}>{props.side}</span>}
+      </p>
     </div>
   )
 }
@@ -136,17 +141,17 @@ function HitCards({ session, t, fmt }: Pick<XRayTabProps, 'session' | 't' | 'fmt
         ratio={provider.rate}
         note={providerNote}
         // The pill shows the overall rate; naming it here keeps the two numbers apart.
-        foot={`${overall === null ? '' : `${t('xr.overall', { rate: fmt.percent(overall) })} · `}${t('xr.provFoot')}`}
+        side={overall !== null && t('xr.overall', { rate: fmt.percent(overall) })}
         fmt={fmt}
       />
       <HitStat
         title={t('xr.local')}
         tag={t('xr.localTag')}
+        tip={infoTip(t, t('xr.local'), t('xr.localFoot'))}
         ratio={local.ratio}
         note={local.ratio === null
           ? t('xr.localNone')
           : t('xr.localNote', { matched: fmt.integer(local.matchedBytes!), total: fmt.integer(local.totalBytes!) })}
-        foot={t('xr.localFoot')}
         tone="mute"
         fmt={fmt}
       />
@@ -436,6 +441,7 @@ export function XRayTab(props: XRayTabProps) {
       <section className={css.sec} aria-labelledby={`${ids}-cmp`}>
         <div className={css.head}>
           <h3 id={`${ids}-cmp`}>{t('xr.cmp')}</h3>
+          {infoTip(t, t('xr.cmp'), t('xr.cmpHint'))}
           {blame !== null && (
             <span className={`${css.meta} ${css.num}`}>{t('xr.cmpTurns', { n: blame.generation, p: blame.previousGeneration })}</span>
           )}
@@ -444,7 +450,6 @@ export function XRayTab(props: XRayTabProps) {
           <Empty title={t('xr.cmpEmpty')} sub={t('xr.cmpEmptySub')} />
         ) : (
           <>
-            <p className={css.hint}>{t('xr.cmpHint')}</p>
             {!blame.sameRoute && <p className={css.slim}>{t('xr.route')}</p>}
             {driftText && <p className={css.slim} title={driftText}>{t('xr.drift', { changes: driftText })}</p>}
             <XRayBar
@@ -498,23 +503,22 @@ export function XRayTab(props: XRayTabProps) {
       <section className={css.sec} aria-labelledby={`${ids}-cmpl`}>
         <div className={css.head}>
           <h3 id={`${ids}-cmpl`}>{t('xr.compile')}</h3>
+          {infoTip(t, t('xr.compile'), compileOn
+            ? t(`xr.modeDesc.${policy.mode}`)
+            : t('xr.compileOff', { mode: t(`xr.mode.${props.lastActiveMode}`) }))}
           <LabeledSwitch label={t('xr.compileSwitch')} checked={compileOn} onChange={(on) => void actions.setCompileEnabled(on)} />
         </div>
-        <div className={css.compile} data-off={compileOn ? undefined : ''}>
-          <Seg
-            label={t('xr.modeLabel')}
-            layout="stack"
-            value={policy.mode}
-            options={MODES.map((value) => ({ value, label: t(`xr.mode.${value}`) }))}
-            onSelect={(value) => {
-              if (value === policy.mode) return
-              void (value === 'observe-only' ? actions.setCompileEnabled(false) : actions.setMode(value))
-            }}
-          />
-          <p className={css.hint}>
-            {compileOn ? t(`xr.modeDesc.${policy.mode}`) : t('xr.compileOff', { mode: t(`xr.mode.${props.lastActiveMode}`) })}
-          </p>
-        </div>
+        <Seg
+          label={t('xr.modeLabel')}
+          layout="stack"
+          off={!compileOn}
+          value={policy.mode}
+          options={MODES.map((value) => ({ value, label: t(`xr.mode.${value}`) }))}
+          onSelect={(value) => {
+            if (value === policy.mode) return
+            void (value === 'observe-only' ? actions.setCompileEnabled(false) : actions.setMode(value))
+          }}
+        />
         {idleRules > 0 && (
           <p className={css.hint}>
             {fmt.plural('xr.rulesIdle', idleRules, { count: idleRules })}{' '}
@@ -526,6 +530,7 @@ export function XRayTab(props: XRayTabProps) {
       <section className={css.sec} aria-labelledby={`${ids}-seg`}>
         <div className={css.head}>
           <h3 id={`${ids}-seg`}>{t('seg.title')}</h3>
+          {mode === 'single' && infoTip(t, t('seg.title'), t('seg.onlySystem'))}
           {rows.length > 0 && (
             <span className={css.meta}>
               {fmt.clauses([
@@ -535,7 +540,6 @@ export function XRayTab(props: XRayTabProps) {
             </span>
           )}
         </div>
-        {mode === 'single' && <p className={css.meta}>{t('seg.onlySystem')}</p>}
         {rows.length === 0 ? (
           <Empty title={t('seg.empty')} sub={t('seg.emptySub')} />
         ) : (

@@ -470,10 +470,18 @@ describe('drawer shell', () => {
     expect(tabs().map((tab) => tab.getAttribute('aria-controls'))).toEqual([panel().id, null, null])
     expect(tabs().map((tab) => tab.tabIndex)).toEqual([0, -1, -1])
     expect(panel().getAttribute('aria-labelledby')).toBe(tabs()[0]!.id)
+    // The tab bar stays pinned above the panel, which is the only scroller.
+    expect(panel().contains(screen.getByRole('tablist'))).toBe(false)
+    expect(panel().previousElementSibling!.contains(screen.getByRole('tablist'))).toBe(true)
+    // A live push keeps the same scroller (and its scroll position); only a tab change remounts it.
+    const first = panel()
+    h.push(makeSnapshot({ generatedAtMs: BASE_MS + 1 }))
+    expect(panel()).toBe(first)
 
     act(() => tabs()[0]!.focus())
     fireEvent.keyDown(tabs()[0]!, { key: 'ArrowRight' })
     expect(h.uiStore.getSnapshot().tab).toBe('keepalive')
+    expect(panel()).not.toBe(first)
     expect(document.activeElement).toBe(tabs()[1])
     expect(tabs().map((tab) => tab.getAttribute('aria-selected'))).toEqual(['false', 'true', 'false'])
     expect(tabs().map((tab) => tab.getAttribute('aria-controls'))).toEqual([null, panel().id, null])
@@ -621,6 +629,12 @@ function xraySnapshot(patch: Partial<CachelineStateSnapshot> = {}, sessionPatch:
 
 const options = () => within(screen.getByRole('listbox', { name: 'Prompt segment strip' })).getAllByRole('option')
 const notice = () => document.querySelector<HTMLElement>('[data-notice]')!
+/** Text of the info tip beside `label` (the tooltip mock renders it right after its trigger). */
+const tipOf = (scope: HTMLElement, label: string) => {
+  const tip = within(scope).getByRole('button', { name: `About ${label}` }).nextElementSibling as HTMLElement
+  expect([tip.dataset.portal, tip.dataset.side, tip.dataset.click, tip.dataset.max]).toEqual(['true', 'top', '', '280'])
+  return tip.textContent
+}
 const rowOf = (label: string) => screen.getByRole('button', { name: label }).closest<HTMLElement>('[role="row"]')!
 const inspector = () => screen.queryByRole('region', { name: 'Segment details' })
 const approveButtons = () => screen.queryAllByRole('button', { name: /^Approve move to end/ })
@@ -630,13 +644,17 @@ describe('X-Ray tab', () => {
     const h = setup(xraySnapshot())
     render(<XRayDrawer {...h.props} />)
     const hits = screen.getByRole('region', { name: 'Cache hits this turn' })
-    expect(hits.textContent).toContain('Provider hit · latest turnProvider-reported40.0%4,000 / 10,000 tokens read from cacheBilling follows the provider’s report')
-    expect(hits.textContent).toContain('Local prefix matchLocal comparison41.0%4,100 / 10,000 bytes match the last turnA local estimate, not provider billing')
+    expect(hits.textContent).toContain('Provider hit · latest turnProvider-reported40.0%4,000 / 10,000 tokens read from cache')
+    expect(hits.textContent).toContain('Local est.41.0%4,100 / 10,000 bytes match the last turn')
+    // The billing caveat is one info tip on the local card; its "Local est." badge stays visible.
+    expect(within(hits).getAllByRole('button').map((button) => button.getAttribute('aria-label'))).toEqual(['About Local prefix match'])
+    expect(tipOf(hits, 'Local prefix match')).toBe('A local estimate, not provider billing. Billing follows the provider’s report.')
+    expect(within(hits).getByText('Local est.').closest('[hidden]')).toBeNull()
     const bars = hits.querySelectorAll<HTMLElement>('i[style]')
     expect([...bars].map((bar) => bar.style.width)).toEqual(['40%', '41%'])
     // The overall rate (shown on the pill) is named here, so the two numbers never look contradictory.
     h.push(xraySnapshot({}, { ledger: makeLedger({ observedHitRate: 0.72 }) }))
-    expect(hits.textContent).toContain('Overall 72% · Billing follows the provider’s report')
+    expect(hits.textContent).toContain('4,000 / 10,000 tokens read from cacheOverall 72%')
   })
 
   it('labels an earlier turn’s rate while generating, shows — for unknown and a real 0% when reported', () => {
@@ -1027,9 +1045,9 @@ describe('Keepalive & ledger tab', () => {
     expect(bar().style.width).toBe('30%')
     expect(bar().parentElement!.dataset.tone).toBeUndefined()
     expect(ttlCard().textContent).toContain('Keeping warm')
-    expect(ttlCard().textContent).toContain('TTL 5 min · built-in')
-    expect(ttlCard().textContent).toContain(`Last request ${clockTime(BASE_MS - 210_000)}`)
-    expect(ttlCard().textContent).toContain('Renews automatically near expiry')
+    // One note row: the renewal line, then the quiet facts joined at its far end.
+    expect(ttlCard().querySelector('p')!.textContent)
+      .toBe(`Renews automatically near expiryLast request ${clockTime(BASE_MS - 210_000)} · TTL 5 min · built-in`)
     await tick(1_000)
     expect(within(ttlCard()).getByRole('timer').textContent).toBe('1:29')
     expect(Number.parseFloat(bar().style.width)).toBeCloseTo(29.667, 2)
@@ -1048,8 +1066,8 @@ describe('Keepalive & ledger tab', () => {
     render(<XRayDrawer {...h.props} />)
     expect(ttlCard().textContent).toContain('Provider-managed')
     expect(ttlCard().textContent).toContain('Not kept warm')
-    expect(ttlCard().textContent).toContain('expiry hidden; only Overtime Lock renews it, periodically')
-    expect(ttlCard().textContent).toContain('Cache lifetime unknown for this model')
+    // The long explanation is the info tip beside the label, never a second line in the card.
+    expect(tipOf(ttlCard(), 'Provider-managed')).toBe('Provider-managed cache, expiry hidden; only Overtime Lock renews it, periodically.')
     expect(within(ttlCard()).queryByRole('timer')).toBeNull()
     // Hidden expiry is not the same as "unavailable": under the lock the cache is renewed.
     h.push(keepaliveSnapshot({
@@ -1062,12 +1080,12 @@ describe('Keepalive & ledger tab', () => {
     expect(ttlCard().textContent).not.toContain('only Overtime Lock renews it')
 
     h.push(makeSnapshot())
-    expect(ttlCard().textContent).toMatch(/^Cache lifetime left—/)
-    expect(ttlCard().textContent).toContain('Set a TTL in settings to keep it warm')
+    expect(ttlCard().textContent).toContain('TTL unknownSet a TTL in settings to keep it warm')
 
     h.push(makeSnapshot({ sessions: [makeSession({ latestGeneration: null, evaluation: makeEvaluation({ reason: 'no-snapshot' }) })] }))
-    expect(ttlCard().textContent).toContain('Not kept warm')
-    expect(ttlCard().textContent).toContain('No request captured yet')
+    // "No request captured yet" is the drawer's live status; the card shows a bare dash and nothing else.
+    expect(ttlCard().textContent).toMatch(/^Cache lifetime leftNot kept warm—/)
+    expect(ttlCard().textContent).not.toContain('No request captured yet')
 
     h.push(keepaliveSnapshot({ profile: makeProfile({ ttlMs: 600_000 }) }, {
       policy: makePolicy({ providerOverrides: [{ model: 'deepseek-*', ttlMs: 600_000 }] }),
@@ -1084,7 +1102,7 @@ describe('Keepalive & ledger tab', () => {
     const h = setup(keepaliveSnapshot({ evaluation: makeEvaluation({ reason: 'not-due', circuitStatus: 'open', expiresAtMs: BASE_MS + 90_000 }) }), { tab: 'keepalive' })
     render(<XRayDrawer {...h.props} />)
     expect(ttlCard().textContent).toContain('Not kept warm')
-    expect(ttlCard().textContent).toContain('Not kept warm: Paused after repeated failures')
+    expect(ttlCard().textContent).toContain('1:30Paused after repeated failures')
     expect(ttlCard().textContent).not.toContain('Renews automatically')
     h.push(keepaliveSnapshot({ evaluation: makeEvaluation({ reason: 'generating', expiresAtMs: BASE_MS + 90_000 }) }))
     expect(ttlCard().textContent).toContain('Keeping warm')
@@ -1100,7 +1118,9 @@ describe('Keepalive & ledger tab', () => {
     expect(within(lockRegion()).getAllByText('Overtime Lock')).toHaveLength(1)
     expect(lockSwitch().getAttribute('aria-checked')).toBe('false')
     expect(pressed()).toEqual([])
-    expect(lockRegion().textContent).toContain('Off')
+    // Off is the switch's own state: no status line repeats it.
+    expect(lockRegion().querySelector('i[data-s]')).toBeNull()
+    expect(tipOf(lockRegion(), 'Overtime Lock')).toBe('Keeps the cache warm while you’re away. Pick a duration to start.')
 
     fireEvent.click(presets().getByRole('button', { name: '15 min' }))
     // A duration: the host computes the deadline on its own clock.
@@ -1257,7 +1277,9 @@ describe('Keepalive & ledger tab', () => {
     const h = setup(keepaliveSnapshot({ ledger: partial }, { globalLedger: makeLedger({ netSavingsUsd: 1.25, turns: 9, readDiscountUsd: 1.25 }) }), { tab: 'keepalive' })
     render(<XRayDrawer {...h.props} />)
     const ledger = () => screen.getByRole('region', { name: 'Ledger' })
-    expect(ledger().textContent).toContain('Accounted subtotal$0.500')
+    expect(within(ledger()).getByText('Accounted subtotal')).toBeTruthy()
+    expect(ledger().querySelector('[data-partial]')!.textContent).toBe('$0.500')
+    expect(tipOf(ledger(), 'Accounted subtotal')).toBe('Savings minus extra cost')
     expect(ledger().textContent).not.toContain('Net savings$')
     const note = within(ledger()).getByRole('note')
     expect(within(note).getAllByRole('listitem').map((item) => item.textContent)).toEqual([
@@ -1276,7 +1298,8 @@ describe('Keepalive & ledger tab', () => {
 
     fireEvent.click(within(ledger()).getByRole('button', { name: 'All sessions' }))
     expect(h.uiStore.getSnapshot().ledgerScope).toBe('global')
-    expect(ledger().textContent).toContain('Net savings$1.25')
+    expect(tipOf(ledger(), 'Net savings')).toBe('Savings minus extra cost')
+    expect(ledger().textContent).toContain('$1.25Cache read+$1.25')
     expect(within(ledger()).queryByRole('note')).toBeNull()
   })
 
@@ -1517,7 +1540,9 @@ describe('HealthBoardTab', () => {
   it('summarizes the whole board with a five-grade legend and a distribution of the grades present', () => {
     const h = setup(xraySnapshot({ healthBoard: board }), { tab: 'health' })
     const { container } = render(<XRayDrawer {...h.props} />)
-    expect(screen.getByText('Across all sessions. Lower scores break the cache more often.')).toBeTruthy()
+    expect(tipOf(container, 'Prompt health')).toContain('Across all sessions. Lower scores break the cache more often.')
+    // The board is global whatever the session picker shows, and says so without the tip.
+    expect(screen.getByText('All sessions').closest('[hidden]')).toBeNull()
     expect(container.textContent).toContain('Tracked4 items')
     expect(container.textContent).toContain('Wasted so far≈6.1k tokens (est.)')
     expect(container.textContent).toContain('Worth fixing2 items · grade C or lower')
@@ -1552,7 +1577,7 @@ describe('HealthBoardTab', () => {
     render(<XRayDrawer {...h.props} />)
     const row = (label: string) => screen.getByRole('button', { name: `View ${label} in X-Ray` }).closest<HTMLElement>('[role="row"]')!
     expect(within(row('tool:bash')).getByRole('img', { name: 'Grade F' }).textContent).toBe('F')
-    const score = within(row('env')).getByTitle('Rate and waste within the grade; ordering only')
+    const score = within(row('env')).getByRole('img', { name: /^Grade / }).nextElementSibling!
     expect(Number(score.textContent)).toBeGreaterThanOrEqual(35)
     expect(Number(score.textContent)).toBeLessThanOrEqual(54)
     expect(row('env').textContent).toContain('Broke the cache 4 times in 5 turns')
@@ -1590,11 +1615,15 @@ describe('HealthBoardTab', () => {
   it('drills into the X-Ray by contributor identity, pinning, focusing and announcing the row', () => {
     const h = setup(xraySnapshot({ healthBoard: [makeHealth('env', 'D'), ...board.slice(1)] }), { tab: 'health' })
     render(<XRayDrawer {...h.props} />)
+    const healthPanel = screen.getByRole('tabpanel')
     fireEvent.click(screen.getByRole('button', { name: 'View env in X-Ray' }))
     expect(screen.getByRole('tab', { name: 'X-Ray' }).getAttribute('aria-selected')).toBe('true')
     const name = screen.getByRole('button', { name: 'env' })
     expect(name.getAttribute('aria-pressed')).toBe('true')
     expect(document.activeElement).toBe(name)
+    // The panel is keyed by tab, so it opens at its top; focus still reaches the row in the new one.
+    expect(screen.getByRole('tabpanel')).not.toBe(healthPanel)
+    expect(screen.getByRole('tabpanel').contains(name)).toBe(true)
     expect(options()[1]!.getAttribute('aria-selected')).toBe('true')
     expect(announcer()).toBe('Showing env in the X-Ray')
   })
@@ -1608,6 +1637,7 @@ describe('HealthBoardTab', () => {
     const drill = document.querySelector<HTMLElement>('[data-drill-notice]')!
     expect(drill.textContent).toContain('env isn’t in the latest comparison.')
     expect(document.activeElement).toBe(drill)
+    expect(drill.parentElement).toBe(screen.getByRole('tabpanel'))
     expect(announcer()).toBe('env isn’t in the latest comparison.')
     // Same name, different plugin: nothing was pinned silently.
     expect(options().some((option) => option.getAttribute('aria-selected') === 'true')).toBe(false)
@@ -1917,6 +1947,13 @@ describe('fix wave B drawer', () => {
     expect(drawer).toMatch(/@container dshcl[\s\S]*\.reason \{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/)
     expect(drawer).toContain('.lrow { grid-template-columns: 64px max-content minmax(0, 1fr) 84px; }')
     expect(drawer).toContain("'i n s l' / 28px minmax(0, 1fr) 168px 120px")
+    // The drawer fills DSH's fixed-height tab body and `.panel` is its only scroller.
+    expect(drawer).toMatch(/\.drawer \{[^}]*container: dshcl \/ inline-size;[^}]*flex-direction: column;[^}]*height: 100%;[^}]*min-height: 0;/)
+    expect(drawer).toMatch(/\.panel \{[^}]*align-content: start;[^}]*overflow: hidden auto;[^}]*scrollbar-gutter: stable;/)
+    // Element resets never outrank a class rule (the note's margin under a 6px bar, the strip legend's).
+    expect(drawer).toContain('.vars :where(p, ul, dl, dd, h3) { margin: 0; }')
+    expect(drawer).not.toMatch(/\.vars (:is\()?(p|ul|dl|dd|h3)\b/)
+    expect(bar).toContain('.strip .legend {')
     expect(bar).toContain(':has(+ .end)')
     expect(bar).toContain('box-shadow: inset -1px 0 var(--cl-mute)')
     expect(bar.endsWith('}\n')).toBe(true)

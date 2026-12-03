@@ -183,6 +183,16 @@ describe('build-client + check-client-bundle', () => {
     expect(checkCss(blocks[0]!.body).failures).toEqual([])
   })
 
+  it('ships the pinned-header scroll shell and the zero-specificity resets intact after minification', () => {
+    const css = extractCss(code)
+    expect(css).toMatch(/_drawer\{container:dshcl ?\/ ?inline-size;[^}]*flex-direction:column;[^}]*height:100%;[^}]*min-height:0\}/)
+    expect(css).toMatch(/_panel\{[^}]*align-content:start;[^}]*overflow:hidden auto;[^}]*scrollbar-gutter:stable\}/)
+    expect(css).toMatch(/_vars :where\(p,ul,dl,dd,h3\)\{margin:0\}/)
+    expect(css).not.toMatch(/_vars (:is\()?(p|ul|dl|dd|h3)\b/)
+    // XRayBar's rules are emitted before the drawer's, so its legend needs the second class to win.
+    expect(css).toMatch(/\.dshcl_[0-9a-f]{6}_strip \.dshcl_[0-9a-f]{6}_legend\{margin-top:12px\}/)
+  })
+
   it('carries no core barrel code and none of the retired rc.5 primitives', () => {
     expect(code).not.toContain('Deployment persona prefix')
     for (const name of ['SegmentedControl', 'SegmentedTabs', 'DisclosureRow']) expect(code).not.toContain(name)

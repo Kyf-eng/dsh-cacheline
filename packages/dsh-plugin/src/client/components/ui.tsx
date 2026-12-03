@@ -4,7 +4,8 @@
 import { Fragment, h } from './jsx.js'
 import { useEffect, useRef } from 'react'
 import type { SectionRiskLevel } from '@dsh-cacheline/core'
-import { StateDot, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconInfoOutlineRegular, StateDot, Switch, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionCachelineView } from '../../shared/protocol.js'
 import css from './XRayDrawer.module.css'
 
@@ -64,12 +65,14 @@ export interface SegProps<V extends string> {
   /** Narrow layout; the drawer's container query widens it. */
   readonly layout?: 'stack' | 'grid2'
   readonly busy?: boolean
+  /** Dimmed until hovered or focused (the group is overridden by a master switch that is off). */
+  readonly off?: boolean
 }
 
 /** Toggle-button group (`aria-pressed`), every option tabbable. */
-export function Seg<V extends string>({ label, value, options, onSelect, size, layout, busy }: SegProps<V>) {
+export function Seg<V extends string>({ label, value, options, onSelect, size, layout, busy, off }: SegProps<V>) {
   return (
-    <div role="group" aria-label={label} className={css.seg} data-size={size} data-layout={layout} aria-busy={busy || undefined}>
+    <div role="group" aria-label={label} className={css.seg} data-size={size} data-layout={layout} data-off={off ? '' : undefined} aria-busy={busy || undefined}>
       {options.map((option) => (
         <button key={option.value} type="button" aria-pressed={option.value === value} onClick={() => onSelect(option.value)}>
           {option.label}
@@ -93,6 +96,23 @@ export function LabeledSwitch(props: {
       <span aria-hidden="true">{props.label}</span>
       <Switch checked={props.checked} onChange={props.onChange} label={props.label} />
     </label>
+  )
+}
+
+/**
+ * The "i" beside a label: explanatory copy lives here instead of in subtitles. Hover, keyboard focus or
+ * a click (which pins it; Escape closes) opens the DSH tooltip. Always portaled: the drawer is a query
+ * container, which would otherwise capture the tooltip's `position: fixed`. `label` is the visible
+ * label it explains (the button is named "About {label}"). A plain function like `busyIcon`: place
+ * the result right after the label, inside the same flex row.
+ */
+export function infoTip(t: Translate, label: string, text: string) {
+  return (
+    <Tooltip label={text} side="top" portal openOnClick maxWidth={280}>
+      <button type="button" className={css.tip} aria-label={t('dr.about', { name: label })}>
+        <IconInfoOutlineRegular size={14} aria-hidden="true" />
+      </button>
+    </Tooltip>
   )
 }
 

@@ -1,6 +1,7 @@
 /* Drawer shell, three tabs and the settings dialog. Verified DSH 0.2.2-rc.5 tokens only, behind short
    `--cl-*` aliases. `.vars` sits on the drawer root and on every Modal body (modals are portaled).
-   Base rules are the narrow layout; the one `@container dshcl` block at the end widens it. */
+   Base rules are the narrow layout; the one `@container dshcl` block at the end widens it.
+   Element resets use `:where()` so they never outrank a class rule. */
 
 .vars {
   --cl-card:var(--dsw-alias-bg-layer-1);
@@ -21,12 +22,12 @@
   font: var(--dsw-font-xs-13, 13px/20px var(--dsw-font-family));
 }
 
-.vars :is(p, ul, dl, dd, h3) { margin: 0; }
-.vars ul { padding: 0; list-style: none; }
-.vars h3 { font-size: 14px; line-height: 22px; font-weight: 600; }
+.vars :where(p, ul, dl, dd, h3) { margin: 0; }
+.vars :where(ul) { padding: 0; list-style: none; }
+.vars :where(h3) { font-size: 14px; line-height: 22px; font-weight: 600; }
 
 /* Our own buttons only (zero extra specificity); DSH `Button`s keep their own styles. */
-.vars :where(.tabs button, .seg button, .name, .ibtn, .sort, .link) {
+.vars :where(.tabs button, .seg button, .name, .ibtn, .tip, .sort, .link) {
   padding: 0;
   border: 0;
   background: none;
@@ -35,7 +36,7 @@
   cursor: pointer;
 }
 
-.vars :is(.tabs button, .seg button, .name, .sort, .ibtn, .pick select, .select, .scroll, .notice, .ban, .link, [role='option']):focus-visible {
+.vars :is(.tabs button, .seg button, .name, .sort, .ibtn, .tip, .pick select, .select, .scroll, .notice, .ban, .link, [role='option']):focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }
@@ -55,9 +56,7 @@
 
 .meta,
 .note,
-.foot,
 .legend,
-.ttlFoot,
 .partial,
 .reason,
 .err {
@@ -66,7 +65,6 @@
 }
 
 .meta,
-.foot,
 .reason,
 .facts dt { color: var(--cl-t3); }
 
@@ -100,6 +98,7 @@
 
 .top,
 .head,
+.note,
 .ban,
 .notice,
 .line,
@@ -127,26 +126,28 @@
 
 .top,
 .head,
+.note,
 .line,
 .bottom,
 .tool,
-.ttlHead,
-.ttlFoot,
 .lab {
   justify-content: space-between;
 }
 
 /* Shell */
 
-.drawer { container: dshcl / inline-size; min-width: 0; }
-.body { display: grid; gap: 16px; padding: 12px 12px 24px; }
+/* DSH's `.tabBody` is a fixed-height flex column with `overflow: hidden`: the drawer fills it, the
+   header stays put and `.panel` is the one scroller. The query container is the drawer, not the
+   scroller, so the layout never depends on the scrollbar. */
+.drawer { container: dshcl / inline-size; display: flex; flex: 1 1 auto; flex-direction: column; height: 100%; min-width: 0; min-height: 0; }
+.hdr { display: grid; flex: none; gap: 12px; padding: 12px 12px 0; }
 
 .pick {
   position: relative;
   flex: 1 1 200px;
   flex-wrap: nowrap;
   max-width: 360px;
-  height: 36px;
+  height: 30px;
   padding-left: 12px;
   border: 1px solid var(--cl-edge);
   border-radius: var(--dsw-radius-md);
@@ -158,7 +159,7 @@
 .pick select {
   flex: 1;
   min-width: 0;
-  height: 34px;
+  height: 30px;
   padding-right: 30px;
   border: 0;
   background: none;
@@ -171,7 +172,7 @@
 .pick::after {
   content: '';
   position: absolute;
-  top: 13px;
+  top: 10px;
   right: 14px;
   width: 6px;
   height: 6px;
@@ -203,16 +204,34 @@
 .ban[data-tone='bad'] { border-color: var(--cl-bad); }
 .ban > span { flex: 1; overflow-wrap: anywhere; }
 
-.ibtn { display: inline-grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: var(--dsw-radius-sm); color: var(--cl-t2); }
-.ibtn:hover { background: var(--cl-hover); color: var(--cl-t1); }
+.ibtn,
+.tip { display: inline-grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: var(--dsw-radius-sm); color: var(--cl-t2); }
+/* `aria-describedby` is set by the DSH tooltip while it is open. */
+.ibtn:hover,
+.tip:is(:hover, [aria-describedby]) { background: var(--cl-hover); color: var(--cl-t1); }
+/* Sits right after its label in any flex row and pushes whatever follows to the far end. */
+.tip { width: 20px; height: 20px; margin: 0 auto 0 -4px; border-radius: 50%; color: var(--cl-t3); cursor: help; }
 .ibtn:disabled { opacity: 0.4; }
 
 .tabs { display: flex; gap: 20px; box-shadow: inset 0 -1px var(--cl-line); }
-.tabs button { flex: none; padding: 10px 0 8px; border-bottom: 2px solid transparent; color: var(--cl-t2); font-weight: 500; }
+.tabs button { flex: none; padding: 8px 0 6px; border-bottom: 2px solid transparent; color: var(--cl-t2); font-weight: 500; }
 .tabs button:hover { color: var(--cl-t1); }
-.tabs [aria-selected='true'] { border-bottom-color: var(--cl-acc); color: var(--cl-t1); font-weight: 600; }
+/* Same weight as at rest, so switching tabs never nudges the labels sideways. */
+.tabs [aria-selected='true'] { border-bottom-color: var(--cl-acc); color: var(--cl-t1); }
 
-.panel { display: grid; gap: 24px; min-width: 0; }
+/* The right padding is 12px less the 5px DSH scrollbar gutter, which is always reserved. */
+.panel {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 24px;
+  min-height: 0;
+  padding: 16px 7px 32px 12px;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
 
 .empty { display: grid; gap: 4px; padding: 18px 20px; border: 1px dashed var(--cl-edge); border-radius: var(--dsw-radius-md); }
 .empty span { color: var(--cl-t2); }
@@ -227,7 +246,6 @@
 }
 
 .sec,
-.compile,
 .insp,
 .modal,
 .ovr,
@@ -247,20 +265,21 @@
   display: grid;
   grid-auto-columns: minmax(0, 1fr);
   grid-auto-flow: column;
-  gap: 3px;
-  padding: 3px;
+  gap: 2px;
+  padding: 2px;
   border: var(--cl-b);
   border-radius: var(--dsw-radius-md);
   background: var(--cl-card);
 }
 
-.seg button { height: 36px; padding: 0 12px; border-radius: var(--dsw-radius-sm); color: var(--cl-t2); font-weight: 500; white-space: nowrap; }
+.seg button { height: 32px; padding: 0 10px; border-radius: var(--dsw-radius-sm); color: var(--cl-t2); font-weight: 500; white-space: nowrap; }
 .seg button:hover { background: var(--cl-hover); color: var(--cl-t1); }
-.seg [aria-pressed='true'] { background: var(--cl-raise); color: var(--cl-t1); box-shadow: inset 0 0 0 1px var(--cl-acc); }
+/* Selection is a neutral raised fill; the accent stays for data, primary actions and the focus ring. */
+.seg [aria-pressed='true'] { background: var(--cl-raise); color: var(--cl-t1); box-shadow: inset 0 0 0 1px var(--cl-edge); }
 .seg[data-layout='stack'] { grid-auto-flow: row; }
 .seg[data-layout='grid2'] { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row; }
 .seg[data-size='sm'] { display: inline-grid; }
-.seg[data-size='sm'] button { height: 28px; }
+.seg[data-size='sm'] button { height: 24px; }
 
 .swRow { flex-wrap: nowrap; gap: 10px; color: var(--cl-t2); }
 
@@ -277,12 +296,12 @@
 .stat + .stat,
 .ledger > div + div { border-top: var(--cl-b); }
 
-.lab { display: flex; align-items: baseline; gap: 8px; color: var(--cl-t2); }
-.lab small { color: var(--cl-t3); font-size: 11px; }
+.lab { display: flex; align-items: center; gap: 8px; color: var(--cl-t2); }
 
-.val { display: block; margin-top: 8px; font-size: 32px; line-height: 40px; font-weight: 500; }
+.val { display: block; margin-top: 6px; font-size: 32px; line-height: 40px; font-weight: 500; }
 .val small { color: var(--cl-t2); font-size: 16px; }
-.val[data-empty] { color: var(--cl-mute); }
+/* A slim dash on the same line box: no value yet must not read as a second bar. */
+.val[data-empty] { color: var(--cl-mute); font-size: 20px; font-weight: 400; }
 .val[data-text] { font-size: 20px; line-height: 28px; }
 
 .bar,
@@ -299,7 +318,8 @@
 .bar[data-tone='mute'] i { background: var(--cl-mute); }
 .bar[data-tone='warn'] i { background: var(--cl-warn); }
 
-.note { margin-top: 10px; color: var(--cl-t2); }
+.note { gap: 0 12px; margin-top: 10px; color: var(--cl-t2); }
+.note:empty { display: none; }
 
 /* Legend swatches (strip, segment table, grades) */
 
@@ -323,9 +343,8 @@
 
 /* Compile */
 
-.compile { gap: 10px; }
-.compile[data-off] .seg { opacity: 0.45; }
-.compile[data-off] .seg:is(:hover, :focus-within) { opacity: 1; }
+.seg[data-off] { opacity: 0.45; }
+.seg[data-off]:is(:hover, :focus-within) { opacity: 1; }
 
 /* Segment table (narrow: stacked two-line rows) and health table */
 
@@ -368,12 +387,9 @@
 
 /* Keepalive */
 
-.ttlHead { display: flex; flex-wrap: wrap; gap: 10px 16px; }
-.ttlSide { display: grid; justify-items: start; gap: 6px; }
-.ttlFoot { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 12px; color: var(--cl-t2); }
 .status { color: var(--cl-t2); }
 
-.line { min-height: 52px; padding: 8px 0; border-top: var(--cl-b); }
+.line { min-height: 32px; padding: 8px 0; border-top: var(--cl-b); }
 .pips { display: flex; gap: 4px; }
 .pips i { width: 16px; height: 6px; border-radius: 3px; background: var(--cl-edge); }
 .pips [data-on] { background: var(--cl-acc); }
@@ -382,7 +398,7 @@
 
 /* Ledger */
 
-.ledger > div + div { display: grid; align-content: center; }
+.ledger > div { display: grid; align-content: center; }
 .ledger .val { font-size: 28px; line-height: 36px; }
 .partial { margin-top: 8px; color: var(--cl-t2); }
 
@@ -474,12 +490,12 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .bar i { transition: width 0.2s; }
-  .compile .seg { transition: opacity 0.15s; }
+  .seg { transition: opacity 0.15s; }
 }
 
 @container dshcl (min-width: 620px) {
-  .body { gap: 20px; padding: 20px 24px 32px; }
-  .panel { gap: 32px; }
+  .hdr { padding: 16px 24px 0; }
+  .panel { gap: 28px; padding: 20px 19px 40px 24px; }
   .tabs { gap: 28px; }
   .stats2 { grid-template-columns: 1fr 1fr; }
   .stat, .ledger > div, .ttl, .ov { padding: 20px 22px; }
@@ -494,8 +510,6 @@
   .bytes .meta, .mini { display: block; white-space: nowrap; }
   .reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .irow { padding-left: 42px; }
-  .ttlHead { flex-wrap: nowrap; }
-  .ttlSide { justify-items: end; }
   .lrow { grid-template-columns: 64px max-content minmax(0, 1fr) 84px; }
   .ledger { grid-template-columns: 220px minmax(0, 1fr); }
   .ledger .val { font-size: 34px; line-height: 44px; }
@@ -505,6 +519,6 @@
   .stats3 { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 20px; }
   .s3 { display: grid; justify-content: start; gap: 0; }
   .s3 b { font-size: 28px; line-height: 40px; }
-  .hrow { grid-template: 'g i c r w' / 52px minmax(0, 1fr) 76px 120px 92px; }
+  .hrow { grid-template: 'g i c r w' / 52px minmax(0, 1fr) 76px 120px 108px; }
   .hh { display: grid; }
 }

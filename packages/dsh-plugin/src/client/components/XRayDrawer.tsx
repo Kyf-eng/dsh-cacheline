@@ -193,7 +193,7 @@ export function XRayDrawer({ useCacheline, useClock, useUi, actions: slotActions
   return (
     <div className={`${css.vars} ${css.drawer}`} data-link={link.status}>
       <div className={css.sr} aria-live="polite" aria-atomic="true" data-announcer="">{announcement}</div>
-      <div className={css.body}>
+      <div className={css.hdr}>
         <div className={css.top}>
           <label className={css.pick}>
             <span>{t('dr.session')}</span>
@@ -254,15 +254,16 @@ export function XRayDrawer({ useCacheline, useClock, useUi, actions: slotActions
             )
           })}
         </div>
-        <div role="tabpanel" id={panelId} aria-labelledby={tabId(ui.tab)} className={css.panel}>
-          {notice !== null && (
-            <div ref={noticeRef} tabIndex={-1} className={css.ban} role="status" data-drill-notice="">
-              <span>{notice}</span>
-              {dismiss(() => setDrillNotice(null))}
-            </div>
-          )}
-          {content}
-        </div>
+      </div>
+      {/* The only scroller. Keyed by tab, so every tab opens at its top. */}
+      <div key={ui.tab} role="tabpanel" id={panelId} aria-labelledby={tabId(ui.tab)} className={css.panel}>
+        {notice !== null && (
+          <div ref={noticeRef} tabIndex={-1} className={css.ban} role="status" data-drill-notice="">
+            <span>{notice}</span>
+            {dismiss(() => setDrillNotice(null))}
+          </div>
+        )}
+        {content}
       </div>
       <SettingsModal
         open={ui.settingsOwner === ids}

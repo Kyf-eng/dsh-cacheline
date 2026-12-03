@@ -27,7 +27,7 @@ import {
 } from '../selectors.js'
 import type { DispatchResult } from '../store.js'
 import type { KeepaliveSettingsDraft, OverridesDraft } from '../ui-store.js'
-import { busyIcon, LabeledSwitch } from './ui.js'
+import { busyIcon, infoTip, LabeledSwitch } from './ui.js'
 import css from './XRayDrawer.module.css'
 
 const TTL_KINDS: readonly TtlKind[] = ['sliding', 'long-opaque', 'unknown']
@@ -307,9 +307,11 @@ function ProviderOverridesEditor({ overrides, policyRevision, draft, busy, onDra
 
   return (
     <div className={css.sec} role="group" aria-labelledby={`${ids}-title`}>
-      <h3 id={`${ids}-title`}>{t('set.ovr')}</h3>
+      <div className={css.head}>
+        <h3 id={`${ids}-title`}>{t('set.ovr')}</h3>
+        {infoTip(t, t('set.ovr'), t('set.pattern'))}
+      </div>
       {conflict && <ConflictBanner onReload={reload} t={t} />}
-      <p className={css.meta}>{t('set.pattern')}</p>
       {rows.length === 0 && <p className={css.hint}>{t('set.ovrEmpty')}</p>}
       {rows.map((row, index) => {
         const errors = result.ok ? undefined : result.errors[row.key]
@@ -450,12 +452,14 @@ export function SettingsModal({ open, onClose, policy, policyRevision, keepalive
           <>
             <section className={css.sec} aria-labelledby={`${ids}-compile`}>
               <h3 id={`${ids}-compile`}>{t('set.compile')}</h3>
-              <LabeledSwitch
-                label={t('set.suffix')}
-                checked={policy.preserveSuffixPrecedence}
-                onChange={(value) => void actions.setPreserveSuffix(value)}
-              />
-              <p className={css.hint}>{t('set.suffixHint')}</p>
+              <div className={css.btns}>
+                <LabeledSwitch
+                  label={t('set.suffix')}
+                  checked={policy.preserveSuffixPrecedence}
+                  onChange={(value) => void actions.setPreserveSuffix(value)}
+                />
+                {infoTip(t, t('set.suffix'), t('set.suffixHint'))}
+              </div>
             </section>
             <KeepaliveConfigForm
               config={policy.keepaliveConfig}
