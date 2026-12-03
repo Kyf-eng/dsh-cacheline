@@ -1713,7 +1713,7 @@ describe('Cordis client entry', () => {
 
   it('mounts the plugin stylesheet per apply() and removes it on fiber disposal (re-mount safe)', async () => {
     stubNetwork()
-    const selector = 'style[data-plugin="dsh-cacheline"][data-plugin-css="dsh-cacheline/client.css"]'
+    const selector = 'style[data-plugin="@kyf-eng/dsh-cacheline"][data-plugin-css="@kyf-eng/dsh-cacheline/client.css"]'
     ;(globalThis as { __dshclCss?: string }).__dshclCss = '.dshcl_abcdef_x{color:inherit}'
     try {
       const first = createMockContext()

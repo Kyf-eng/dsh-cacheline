@@ -4,6 +4,8 @@
     "lib": ["ES2023", "DOM"],
     "rootDir": "src",
     "outDir": "lib",
+    "sourceMap": false,
+    "declarationMap": false,
     "types": []
   },
   "include": ["src/**/*.ts"],

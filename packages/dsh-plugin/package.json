@@ -1,9 +1,32 @@
 {
-  "name": "dsh-cacheline",
-  "version": "0.1.0",
-  "description": "Multi-plugin prompt-cache compiler, prefix X-ray blame workbench, and anti-loss silent keepalive engine for DeepSeek Harness (DSH)",
+  "name": "@kyf-eng/dsh-cacheline",
+  "version": "0.2.0",
+  "description": "DeepSeek Harness plugin: prompt-cache compiler, prefix X-ray blame workbench, and anti-loss silent keepalive engine.",
+  "author": "Kyf-eng",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://github.com/Kyf-eng/dsh-cacheline#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Kyf-eng/dsh-cacheline.git",
+    "directory": "packages/dsh-plugin"
+  },
+  "bugs": {
+    "url": "https://github.com/Kyf-eng/dsh-cacheline/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "prompt-cache",
+    "kv-cache",
+    "keepalive",
+    "cacheline"
+  ],
+  "icon": "./icon.svg",
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "./lib/host/index.js",
   "types": "./lib/host/index.d.ts",
   "exports": {
@@ -15,18 +38,22 @@
       "default": "./lib/client.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
     "lib",
     "README.md",
     "README.zh-CN.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
     "node": ">=22.0.0",
-    "dsh": ">=0.2.2-rc.5"
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
   },
   "dsh": {
     "manifestVersion": 1,
@@ -48,7 +75,7 @@
     }
   },
   "scripts": {
-    "build:host": "tsc -p tsconfig.json",
+    "build:host": "node scripts/build-host.mjs",
     "build:client": "node scripts/build-client.mjs",
     "check:client": "node scripts/check-client-bundle.mjs",
     "build": "pnpm run build:host && pnpm run build:client && pnpm run check:client",
@@ -57,14 +84,12 @@
     "test": "vitest run",
     "clean": "rm -rf lib"
   },
-  "dependencies": {
-    "@dsh-cacheline/core": "workspace:*"
-  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",
     "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5"
   },
   "devDependencies": {
+    "@dsh-cacheline/core": "workspace:*",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/react": "^18.3.32",

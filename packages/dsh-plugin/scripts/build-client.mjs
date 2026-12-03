@@ -5,7 +5,7 @@ import * as esbuild from 'esbuild';
 import { scopeCssModule, scopeHash } from './css-scope.mjs';
 import { SEED } from './seed-modules.mjs';
 
-export const PLUGIN_ID = 'dsh-cacheline';
+export const PLUGIN_ID = '@kyf-eng/dsh-cacheline';
 export const CSS_VAR = '__dshclCss';
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');

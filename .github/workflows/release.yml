@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+          cache: pnpm
+      - name: Upgrade npm for Trusted Publishing (OIDC)
+        run: npm install -g npm@latest
+      - name: Install, typecheck, build & test
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          pnpm test
+      - name: Verify tag matches package version
+        id: meta
+        shell: bash
+        run: |
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          EXPECTED="${RAW_TAG#v}"
+          ACTUAL="$(node -p "require('./packages/dsh-plugin/package.json').version")"
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "Tag version ($EXPECTED) does not match package.json ($ACTUAL)" >&2
+            exit 1
+          fi
+          echo "version=$ACTUAL" >> "$GITHUB_OUTPUT"
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+      - name: Publish to npm (Trusted Publishing OIDC or NPM_TOKEN, idempotent)
+        working-directory: packages/dsh-plugin
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          PKG_NAME="$(node -p "require('./package.json').name")"
+          PKG_VER="${{ steps.meta.outputs.version }}"
+          if npm view "${PKG_NAME}@${PKG_VER}" version >/dev/null 2>&1; then
+            echo "${PKG_NAME}@${PKG_VER} is already published on npm; skipping publish."
+          elif [ -z "${NODE_AUTH_TOKEN:-}" ] && ! npm view "${PKG_NAME}" version >/dev/null 2>&1; then
+            echo "${PKG_NAME} has not been published to npm yet (OIDC Trusted Publishing requires one initial manual publish); skipping automated npm publish for bootstrap tag."
+          else
+            npm publish --provenance --access public
+          fi
+      - name: Pack release tarball & attach to GitHub Release
+        working-directory: packages/dsh-plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TGZ="$(npm pack --ignore-scripts | tail -n 1)"
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TGZ" --clobber
+          else
+            gh release create "$TAG" "$TGZ" --generate-notes
+          fi

@@ -1,3 +1,5 @@
+# Bundle patch for @kyf-eng/dsh-cacheline, applied when the bundle is enabled in a profile.
+# The row's `name` must match package.json `name` so DSH also discovers its `dsh.client` half.
 - insert:
     - id: cacheline
-      name: 'dsh-cacheline'
+      name: '@kyf-eng/dsh-cacheline'

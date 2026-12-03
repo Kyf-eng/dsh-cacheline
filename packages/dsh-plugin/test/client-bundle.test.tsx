@@ -31,7 +31,7 @@ import {
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const libBundle = path.join(pkgRoot, 'lib', 'client.js')
-const STYLE_SELECTOR = 'style[data-plugin="dsh-cacheline"][data-plugin-css="dsh-cacheline/client.css"]'
+const STYLE_SELECTOR = 'style[data-plugin="@kyf-eng/dsh-cacheline"][data-plugin-css="@kyf-eng/dsh-cacheline/client.css"]'
 
 /** Theme tokens verified in the installed DSH 0.2.2-rc.5 theme CSS (spec §0 / §2). */
 const VERIFIED_TOKENS = new Set([
@@ -147,7 +147,7 @@ describe('build-client + check-client-bundle', () => {
     expect(report.bytes).toBeLessThanOrEqual(BUNDLE_BUDGET_BYTES)
     expect(report.requires.every((id: string) => (SEED as readonly string[]).includes(id))).toBe(true)
     expect(report.requires).toContain('react')
-    expect(code.startsWith('window.__ModuleLoader__.load({id:"dsh-cacheline",factory:function(require){\n')).toBe(true)
+    expect(code.startsWith('window.__ModuleLoader__.load({id:"@kyf-eng/dsh-cacheline",factory:function(require){\n')).toBe(true)
     // charset: utf8 keeps Chinese copy raw instead of \u escapes.
     expect(code).toContain('前缀一致')
     expect(code).toContain('已核算小计')
@@ -233,7 +233,7 @@ describe('build-client + check-client-bundle', () => {
     expect(checkCss('.dshcl_abcdef_x{color:#fff}').failures.join('\n')).toMatch(/hex/)
     expect(checkCss('@keyframes spin{to{opacity:0}}.dshcl_abcdef_x{animation:spin 1s linear}').failures.join('\n'))
       .toMatch(/unscoped @keyframes spin[\s\S]*unscoped keyframes "spin"/)
-    expect(checkClientBundle('window.__ModuleLoader__.load({id:"dsh-cacheline",factory:function(require){\nrequire(x)\n}});').failures.join('\n'))
+    expect(checkClientBundle('window.__ModuleLoader__.load({id:"@kyf-eng/dsh-cacheline",factory:function(require){\nrequire(x)\n}});').failures.join('\n'))
       .toMatch(/non-literal require/)
   })
 
@@ -267,7 +267,7 @@ describe('loading the built bundle', () => {
   it('loads through window.__ModuleLoader__, requires only seed modules and injects owned CSS once', () => {
     const { loads, requested, requireSeed } = loadBundle()
     expect(loads).toHaveLength(1)
-    expect(loads[0]!.id).toBe('dsh-cacheline')
+    expect(loads[0]!.id).toBe('@kyf-eng/dsh-cacheline')
 
     const exports = loads[0]!.factory(requireSeed)
     expect(typeof exports.apply).toBe('function')
@@ -281,12 +281,12 @@ describe('loading the built bundle', () => {
     const styles = document.querySelectorAll(STYLE_SELECTOR)
     expect(styles).toHaveLength(1)
     const style = styles[0] as HTMLStyleElement
-    expect(style.dataset.plugin).toBe('dsh-cacheline')
-    expect(style.dataset.pluginCss).toBe('dsh-cacheline/client.css')
+    expect(style.dataset.plugin).toBe('@kyf-eng/dsh-cacheline')
+    expect(style.dataset.pluginCss).toBe('@kyf-eng/dsh-cacheline/client.css')
     expect(style.textContent).toBe(extractCss(code))
 
     loads[0]!.factory(requireSeed)
-    expect(document.querySelectorAll('style[data-plugin="dsh-cacheline"]')).toHaveLength(1)
+    expect(document.querySelectorAll('style[data-plugin="@kyf-eng/dsh-cacheline"]')).toHaveLength(1)
   })
 
   it('apply() ensures the style on mount, removes it on disposal and re-inserts it on re-mount', async () => {

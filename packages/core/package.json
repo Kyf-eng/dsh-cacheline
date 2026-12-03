@@ -1,6 +1,7 @@
 {
   "name": "@dsh-cacheline/core",
-  "version": "0.1.0",
+  "private": true,
+  "version": "0.2.0",
   "description": "Zero-dependency prompt-cache compiler, prefix blame engine, keepalive guard, and net-savings ledger for DSH Cacheline",
   "license": "MIT",
   "type": "module",
@@ -12,14 +13,8 @@
       "default": "./lib/index.js"
     }
   },
-  "files": [
-    "lib",
-    "README.md",
-    "LICENSE"
-  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "prepack": "pnpm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "clean": "rm -rf lib"

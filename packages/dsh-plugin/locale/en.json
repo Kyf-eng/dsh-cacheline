@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Cacheline",
+    "description": "Prompt-cache compiler, prefix X-ray blame workbench, and anti-loss silent keepalive engine.",
+    "detail": "README.md"
+  }
+}

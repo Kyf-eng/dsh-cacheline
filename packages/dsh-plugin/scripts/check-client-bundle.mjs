@@ -16,7 +16,7 @@ const DEFAULT_BUNDLE = path.join(pkgRoot, 'lib', 'client.js');
 // UTF-8 bytes on disk (Chinese copy is 3 bytes per character). Covers keepNames, the
 // `dshcl_<hash>_` class prefixes and the core approval helpers with ~4% headroom.
 export const BUNDLE_BUDGET_BYTES = 160_000;
-const WRAPPER_START = 'window.__ModuleLoader__.load({id:"dsh-cacheline",factory:function(require){\n';
+const WRAPPER_START = 'window.__ModuleLoader__.load({id:"@kyf-eng/dsh-cacheline",factory:function(require){\n';
 const CSS_DECL_RE = /var __dshclCss=("(?:[^"\\\n]|\\.)*");\n/;
 const ANIMATION_KEYWORDS = new Set([
   'none', 'infinite', 'linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end',
@@ -133,7 +133,7 @@ export function checkClientBundle(code) {
   const cssReport = css ? checkCss(css) : { failures: [], classes: [], keyframes: [] };
   failures.push(...cssReport.failures);
 
-  for (const marker of ['dsh-cacheline/client.css', 'pluginCss', 'dataset']) {
+  for (const marker of ['@kyf-eng/dsh-cacheline/client.css', 'pluginCss', 'dataset']) {
     if (!code.includes(marker)) failures.push(`style ownership marker "${marker}" missing (data-plugin/data-plugin-css)`);
   }
   if (!code.includes('缓存')) failures.push('zh locale is not emitted as raw UTF-8 (charset: utf8)');

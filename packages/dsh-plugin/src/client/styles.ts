@@ -6,8 +6,8 @@
  */
 declare const __dshclCss: string | undefined
 
-export const STYLE_PLUGIN_ID = 'dsh-cacheline'
-export const STYLE_CSS_ID = 'dsh-cacheline/client.css'
+export const STYLE_PLUGIN_ID = '@kyf-eng/dsh-cacheline'
+export const STYLE_CSS_ID = '@kyf-eng/dsh-cacheline/client.css'
 const STYLE_SELECTOR = `style[data-plugin="${STYLE_PLUGIN_ID}"][data-plugin-css="${STYLE_CSS_ID}"]`
 
 function bundledCss(): string {
